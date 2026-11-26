@@ -1,6 +1,7 @@
 # HaulPilot 360 - Windows quick start
 
-Prerequisite: Node.js 22+ (Node 24 recommended).
+Prerequisite: Node.js 22.18+ (Node 24 recommended). `npm start` runs `server.ts` directly,
+which needs Node's built-in TypeScript type stripping (on by default from 22.18.0).
 
 1. Extract the project folder.
 2. Open Command Prompt in that folder.

@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script>
+      (function() {
+        try {
+          var _fetch = window.fetch;
+          Object.defineProperty(window, 'fetch', {
+            get: function() {
+              return _fetch;
+            },
+            set: function(fn) {
+              _fetch = fn;
+            },
+            configurable: true,
+            enumerable: true
+          });
+        } catch (err) {}
+
+        window.addEventListener('error', function(event) {
+          if (
+            (event.filename && event.filename.indexOf('chrome-extension://') !== -1) ||
+            (event.message && event.message.indexOf('Cannot set property fetch of #<Window>') !== -1)
+          ) {
+            event.preventDefault();
+            if (typeof event.stopImmediatePropagation === 'function') {
+              event.stopImmediatePropagation();
+            }
+            return true;
+          }
+        }, true);
+
+        window.addEventListener('unhandledrejection', function(event) {
+          if (
+            event.reason &&
+            event.reason.message &&
+            event.reason.message.indexOf('Cannot set property fetch of #<Window>') !== -1
+          ) {
+            event.preventDefault();
+            return true;
+          }
+        });
+      })();
+    </script>
+    <title>HaulPilot 360 - Complete American Trucking Operating System</title>
+    <meta name="description" content="Your Trucking World. One Platform. All-in-one American trucking operating system for drivers, owner-operators, dispatchers, fleet managers, and carriers." />
+    <meta property="og:title" content="HaulPilot 360 - Complete American Trucking OS" />
+    <meta property="og:description" content="Your Trucking World. One Platform. Truck navigation, live GPS fleet map, HOS/ELD, dispatch, DVIR inspections, fuel & IFTA, settlements, and driver mobile app." />
+    <meta property="og:type" content="website" />
+    <meta name="theme-color" content="#101C2C" />
+    <script>
+      (function() {
+        try {
+          var t = localStorage.getItem('hp_theme');
+          if (t === 'light') {
+            document.documentElement.classList.remove('dark');
+          } else {
+            document.documentElement.classList.add('dark');
+          }
+        } catch (err) {
+          document.documentElement.classList.add('dark');
+        }
+      })();
+    </script>
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="HaulPilot360" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  </head>
+  <body class="bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100 antialiased font-sans selection:bg-amber-500 selection:text-slate-950 transition-colors duration-200">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

@@ -1,0 +1,7 @@
+{
+  "name": "HaulPilot 360",
+  "description": "The complete American trucking operating system: truck navigation, GPS fleet tracking, HOS/ELD, dispatch, DVIR inspections, fuel & IFTA, settlements, and driver mobile suite.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
+

@@ -13,3 +13,4 @@ dev-dist/
 .vercel/
 *.tsbuildinfo
 
+package-lock.json

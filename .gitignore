@@ -1,16 +1,29 @@
 node_modules/
-build/
 dist/
+build/
 coverage/
 .DS_Store
 *.log
+
 .env*
 !.env.example
-data/
-backups/*.db
+
+/data/
+backups/
+patches/
+
+*.db
+*.db-shm
+*.db-wal
+*.bak
+
 .gmp_cache/
 dev-dist/
 .vercel/
 *.tsbuildinfo
 
-package-lock.json
+
+
+public/assets/aistudio/Paste_*
+public/assets/aistudio/image_ba6fcf1b.png
+public/assets/aistudio/aistudio - Shortcut.lnk

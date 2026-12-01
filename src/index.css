@@ -1,15 +1,16 @@
-@import "tailwindcss";
+﻿@import "tailwindcss";
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+  --font-sans: 'Inter', system-ui, -apple-system, sans-serif;
+  --font-display: 'Space Grotesk', sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, monospace;
   --color-industrial-navy: #101C2C;
   --color-industrial-midnight: #0B1420;
   --color-industrial-charcoal: #171D26;
   --color-industrial-slate: #253140;
-  --color-industrial-orange: #F28C28;
-  --color-industrial-orange-light: #FFAA4C;
+  --color-industrial-orange: #2563EB;
+  --color-industrial-orange-light: #60A5FA;
 }
 
 /* Light Mode Surface & Readability Compatibility Layer across all portals & modals */
@@ -94,3 +95,17 @@ html:not(.dark) textarea {
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.45);
 }
+
+
+
+/* Premium typography */
+h1, h2, h3, h4, h5, h6 { font-family: 'Space Grotesk', sans-serif; }
+
+/* HaulPilot Midnight Blue Theme */
+button[class~=bg-amber-500] { background-color: #2563EB !important; color: #FFFFFF !important; border-color: #3B82F6 !important; box-shadow: 0 6px 20px rgba(37,99,235,.18); }
+button[class~=bg-amber-500]:hover { background-color: #3B82F6 !important; }
+button[class~=bg-amber-500]:focus-visible { outline: 2px solid #60A5FA; outline-offset: 2px; }
+
+/* Midnight Blue primary buttons */
+html body button.bg-amber-500, html body button[class*='bg-amber-500'] { background-color: #2563EB !important; color: #FFFFFF !important; border-color: #3B82F6 !important; box-shadow: 0 6px 20px rgba(37,99,235,.18) !important; }
+html body button.bg-amber-500:hover, html body button[class*='bg-amber-500']:hover { background-color: #3B82F6 !important; }

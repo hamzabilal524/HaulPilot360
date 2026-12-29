@@ -6,13 +6,9 @@ import {
   ShieldCheck,
   Truck,
   ArrowRight,
-  Lock,
   Mail,
-  AlertTriangle,
-  ExternalLink,
 } from 'lucide-react';
 import { useTrucking } from '../../context/TruckingContext';
-import { CarrierAccount } from '../../types/trucking';
 import { PasswordInput } from '../common/PasswordInput';
 
 const EQUIPMENT_OPTIONS = [
@@ -32,14 +28,9 @@ export const CustomerRegistrationModal: React.FC = () => {
   const {
     registrationModalOpen,
     setRegistrationModalOpen,
-    preselectedPlanId,
-    preselectedBillingCycle,
-    subscriptionPlans,
     registerAccount,
     verifyEmail,
     resendVerification,
-    startStripeCheckout,
-    billingStatus,
     setRole,
     showToast,
   } = useTrucking();
@@ -66,19 +57,12 @@ export const CustomerRegistrationModal: React.FC = () => {
   const [selectedBoxLengths, setSelectedBoxLengths] = useState<number[]>([26]);
   const [customBoxLength, setCustomBoxLength] = useState('');
 
-  // Step 3: Plan & Discount
-  const [selectedPlanId, setSelectedPlanId] = useState<CarrierAccount['planId']>('FREE_TRIAL');
-  const [billingCycle, setBillingCycle] = useState<'MONTHLY' | 'ANNUAL'>('MONTHLY');
-  const [discountCode, setDiscountCode] = useState('');
-  const [appliedDiscount, setAppliedDiscount] = useState<{ code: string; percentOff: number } | null>(null);
-
   // Step 4: Verification & Checkout
   const [verifyCode, setVerifyCode] = useState('');
   const [devCodeHint, setDevCodeHint] = useState<string | null>(null);
   const [emailDeliveryMsg, setEmailDeliveryMsg] = useState<string | null>(null);
   const [emailVerified, setEmailVerified] = useState(false);
   const [registrationError, setRegistrationError] = useState<string | null>(null);
-  const [checkoutError, setCheckoutError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -91,13 +75,8 @@ export const CustomerRegistrationModal: React.FC = () => {
       setEmailDeliveryMsg(null);
       setEmailVerified(false);
       setRegistrationError(null);
-      setCheckoutError(null);
-      setDiscountCode('');
-      setAppliedDiscount(null);
-      if (preselectedPlanId) setSelectedPlanId(preselectedPlanId);
-      if (preselectedBillingCycle) setBillingCycle(preselectedBillingCycle);
     }
-  }, [registrationModalOpen, preselectedPlanId, preselectedBillingCycle]);
+  }, [registrationModalOpen]);
 
   if (!registrationModalOpen) return null;
 
@@ -108,32 +87,6 @@ export const CustomerRegistrationModal: React.FC = () => {
   const toggleBoxLength = (len: number) => {
     setSelectedBoxLengths((prev) => (prev.includes(len) ? prev.filter((l) => l !== len) : [...prev, len]));
   };
-
-  const handleApplyCoupon = async () => {
-    if (!discountCode.trim()) return;
-    try {
-      const res = await fetch('/api/billing/validate-coupon', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ code: discountCode }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Invalid coupon');
-      setAppliedDiscount(data.discount);
-      showToast('SUCCESS', 'Promo Applied', `${data.discount.percentOff}% discount applied.`);
-    } catch (err) {
-      setAppliedDiscount(null);
-      showToast('ERROR', 'Coupon Rejected', err instanceof Error ? err.message : 'Invalid code.');
-    }
-  };
-
-  const selectedPlan = subscriptionPlans.find((p) => p.id === selectedPlanId) || subscriptionPlans[0];
-  const rawPrice = selectedPlan
-    ? billingCycle === 'ANNUAL'
-      ? selectedPlan.annualPrice
-      : selectedPlan.monthlyPrice
-    : 0;
-  const finalPrice = appliedDiscount ? Number((rawPrice * (1 - appliedDiscount.percentOff / 100)).toFixed(2)) : rawPrice;
 
   const handleCompleteRegistration = async () => {
     if (selectedEquipment.length === 0) {
@@ -150,7 +103,6 @@ export const CustomerRegistrationModal: React.FC = () => {
 
     setSubmitting(true);
     setRegistrationError(null);
-    setCheckoutError(null);
     try {
       const res = await registerAccount({
         accountType,
@@ -168,8 +120,6 @@ export const CustomerRegistrationModal: React.FC = () => {
         truckingOperationType,
         equipmentTypes: selectedEquipment,
         boxLengthsFeet: selectedEquipment.includes('BOX_TRUCK') ? boxLengths : [],
-        planId: selectedPlanId,
-        billingCycle,
       });
 
       if (res.emailDelivery?.devVerificationCode) {
@@ -209,19 +159,7 @@ export const CustomerRegistrationModal: React.FC = () => {
     setSubmitting(false);
     if (ok) {
       setEmailVerified(true);
-      if (finalPrice === 0 || selectedPlanId === 'FREE_TRIAL') {
-        handleEnterWorkspace();
-      }
-    }
-  };
-
-  const handleLaunchStripeCheckout = async () => {
-    setSubmitting(true);
-    setCheckoutError(null);
-    const res = await startStripeCheckout(selectedPlanId, billingCycle, appliedDiscount?.code);
-    setSubmitting(false);
-    if (!res.ok) {
-      setCheckoutError(res.error || 'Stripe checkout unavailable.');
+      handleEnterWorkspace();
     }
   };
 
@@ -564,87 +502,15 @@ export const CustomerRegistrationModal: React.FC = () => {
 
           {step === 'PLAN' && (
             <div className="space-y-4">
-              <div className="flex items-center justify-between">
-                <span className="font-bold text-white">Choose Billing Cycle & Plan</span>
-                <div className="flex items-center p-1 rounded-xl bg-slate-950 border border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => setBillingCycle('MONTHLY')}
-                    className={`px-3 py-1 rounded-lg text-xs font-bold ${
-                      billingCycle === 'MONTHLY' ? 'bg-[#F28C28] text-black' : 'text-slate-400'
-                    }`}
-                  >
-                    Monthly
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setBillingCycle('ANNUAL')}
-                    className={`px-3 py-1 rounded-lg text-xs font-bold ${
-                      billingCycle === 'ANNUAL' ? 'bg-emerald-500 text-black' : 'text-slate-400'
-                    }`}
-                  >
-                    Annual (2 Months Free)
-                  </button>
+              <div className="p-5 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
+                <div className="flex items-center gap-2 text-white font-bold">
+                  <ShieldCheck className="w-5 h-5 text-emerald-400" />
+                  <span>Simple Monthly Truck Pricing</span>
                 </div>
+                <div className="text-3xl font-black text-white">$10 <span className="text-sm font-medium text-slate-400">per active truck / month</span></div>
+                <p className="text-sm text-slate-300">Drivers are included at no additional charge. Your monthly subscription is based on active trucks only.</p>
+                <p className="text-xs text-slate-400">No free trial. Monthly billing only. Add at least one active truck to your workspace before activating your subscription.</p>
               </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-                {subscriptionPlans.map((plan) => {
-                  const active = selectedPlanId === plan.id;
-                  const price = billingCycle === 'ANNUAL' ? plan.annualPrice : plan.monthlyPrice;
-                  return (
-                    <button
-                      key={plan.id}
-                      type="button"
-                      onClick={() => setSelectedPlanId(plan.id)}
-                      className={`p-3.5 rounded-xl border text-left flex flex-col justify-between transition-all ${
-                        active
-                          ? 'bg-[#F28C28]/10 border-[#F28C28] text-white'
-                          : 'bg-slate-950 border-slate-800 text-slate-300 hover:border-slate-700'
-                      }`}
-                    >
-                      <div>
-                        <div className="flex items-center justify-between">
-                          <span className="font-black text-sm">{plan.name}</span>
-                          {plan.isPopular && (
-                            <span className="text-[10px] font-bold text-[#FFAA4C] uppercase">Popular</span>
-                          )}
-                        </div>
-                        <div className="mt-1 font-mono text-xl font-black text-white">
-                          ${price}
-                          <span className="text-[11px] font-normal text-slate-400">
-                            {price === 0 ? ' · 14d trial' : billingCycle === 'ANNUAL' ? '/yr' : '/mo'}
-                          </span>
-                        </div>
-                        <div className="text-[11px] text-slate-400 mt-1">
-                          {plan.maxTrucks >= 999 ? 'Unlimited Trucks' : `Up to ${plan.maxTrucks} Trucks`} ·{' '}
-                          {plan.maxDrivers >= 999 ? 'Unlimited Drivers' : `${plan.maxDrivers} Drivers`}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-
-              {selectedPlanId !== 'FREE_TRIAL' && (
-                <div className="flex items-center gap-2 p-3 rounded-xl bg-slate-950 border border-slate-800">
-                  <input
-                    type="text"
-                    placeholder="Promo / Discount Code"
-                    value={discountCode}
-                    onChange={(e) => setDiscountCode(e.target.value.toUpperCase())}
-                    className="flex-1 px-3 py-2 rounded-lg bg-slate-900 border border-slate-700 text-white font-mono uppercase"
-                  />
-                  <button
-                    type="button"
-                    onClick={handleApplyCoupon}
-                    className="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-white font-bold"
-                  >
-                    Apply Code
-                  </button>
-                </div>
-              )}
-
               <div className="flex justify-between pt-2">
                 <button
                   type="button"
@@ -715,70 +581,20 @@ export const CustomerRegistrationModal: React.FC = () => {
                 </div>
               )}
 
-              {selectedPlanId !== 'FREE_TRIAL' && finalPrice > 0 ? (
-                <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="font-bold text-white text-sm">
-                        Stripe Hosted Checkout — {selectedPlan?.name} ({billingCycle})
-                      </div>
-                      <div className="text-slate-400">
-                        Total due today: <strong className="text-white font-mono">${finalPrice.toFixed(2)}</strong>
-                      </div>
-                    </div>
-                    <Lock className="w-5 h-5 text-emerald-400" />
-                  </div>
-
-                  {!billingStatus.stripeConfigured && (
-                    <div className="p-3 rounded-lg bg-amber-500/10 border border-amber-500/30 text-amber-200 space-y-1">
-                      <div className="font-bold flex items-center gap-1.5">
-                        <AlertTriangle className="w-4 h-4 text-amber-400" />
-                        Stripe Server Keys Not Configured
-                      </div>
-                      <p className="text-[11px]">
-                        Real Stripe Checkout requires server environment variables ({billingStatus.missingKeys.join(', ')}).
-                        Payment activation only occurs via verified Stripe webhooks—never simulated.
-                      </p>
-                    </div>
-                  )}
-
-                  {checkoutError && (
-                    <div className="p-2.5 rounded-lg bg-rose-500/10 border border-rose-500/30 text-rose-300">
-                      {checkoutError}
-                    </div>
-                  )}
-
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      disabled={submitting}
-                      onClick={handleLaunchStripeCheckout}
-                      className="px-5 py-2.5 rounded-xl bg-[#F28C28] hover:bg-[#FFAA4C] text-black font-black flex items-center gap-2"
-                    >
-                      <span>Proceed to Stripe Checkout</span>
-                      <ExternalLink className="w-4 h-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleEnterWorkspace}
-                      className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
-                    >
-                      Enter Workspace Now
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex justify-end pt-1">
-                  <button
-                    type="button"
-                    onClick={handleEnterWorkspace}
-                    className="px-5 py-2.5 rounded-xl bg-[#F28C28] hover:bg-[#FFAA4C] text-black font-black flex items-center gap-2"
-                  >
-                    <span>Enter Workspace Now</span>
-                    <ArrowRight className="w-4 h-4" />
-                  </button>
-                </div>
-              )}
+              <div className="p-4 rounded-xl bg-slate-950 border border-slate-800 space-y-2">
+                <div className="font-bold text-white">Your workspace is being prepared.</div>
+                <p className="text-sm text-slate-300">After email verification, you can add your active truck and activate your $10 per-truck monthly subscription from the Billing section.</p>
+              </div>
+              <div className="flex justify-end pt-1">
+                <button
+                  type="button"
+                  onClick={handleEnterWorkspace}
+                  className="px-5 py-2.5 rounded-xl bg-[#F28C28] hover:bg-[#FFAA4C] text-black font-black flex items-center gap-2"
+                >
+                  <span>Enter Workspace Now</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
             </div>
           )}
         </div>

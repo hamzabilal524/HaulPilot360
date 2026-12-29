@@ -26,11 +26,37 @@ export const SuperAdminCMS: React.FC = () => {
     adminTotals,
     integrationsStatus,
     auditLogs,
+    carriers,
+    updateCarrierBranding,
+    createCarrierAndInviteOwner,
     refreshAdminOverview,
     showToast,
   } = useTrucking();
 
-  const [activeTab, setActiveTab] = useState<'billing' | 'branding' | 'integrations' | 'system'>('billing');
+  const [activeTab, setActiveTab] = useState<'billing' | 'carriers' | 'branding' | 'integrations' | 'system'>('billing');
+  const [selectedBrandingCarrierId, setSelectedBrandingCarrierId] = useState("");
+  const [carrierBrandName, setCarrierBrandName] = useState("");
+  const [carrierLogoUrl, setCarrierLogoUrl] = useState("");
+  const [carrierPrimaryColor, setCarrierPrimaryColor] = useState("#101C2C");
+  const [carrierAccentColor, setCarrierAccentColor] = useState("#2563EB");
+  const [savingCarrierBranding, setSavingCarrierBranding] = useState(false);
+  const [newCarrier, setNewCarrier] = useState({
+    companyName: '',
+    ownerName: '',
+    ownerEmail: '',
+    phone: '',
+    dotNumber: '',
+    mcNumber: '',
+    address: '',
+    city: '',
+    state: '',
+    zip: '',
+    fleetSize: '1 Power Unit',
+    businessType: 'OWNER_OPERATOR_FLEET',
+  });
+  const [creatingCarrier, setCreatingCarrier] = useState(false);
+  const [createdInviteUrl, setCreatedInviteUrl] = useState('');
+  const [createdInviteEmailSent, setCreatedInviteEmailSent] = useState(false);
 
   // Form fields for CMS synchronized with SQLite
   const [brandName, setBrandName] = useState(cmsConfig.brandName);
@@ -57,6 +83,24 @@ export const SuperAdminCMS: React.FC = () => {
     }
   }, [authUser?.role, refreshAdminOverview]);
 
+  useEffect(() => {
+    if (carriers.length === 0) {
+      setSelectedBrandingCarrierId("");
+      return;
+    }
+
+    const selectedCarrier = carriers.find((carrier) => carrier.id === selectedBrandingCarrierId) || carriers[0];
+    if (!selectedCarrier) return;
+
+    if (selectedCarrier.id !== selectedBrandingCarrierId) {
+      setSelectedBrandingCarrierId(selectedCarrier.id);
+    }
+    setCarrierBrandName(selectedCarrier.brandName || selectedCarrier.name || "");
+    setCarrierLogoUrl(selectedCarrier.logoUrl || "");
+    setCarrierPrimaryColor(selectedCarrier.primaryColor || "#101C2C");
+    setCarrierAccentColor(selectedCarrier.accentColor || "#2563EB");
+  }, [carriers, selectedBrandingCarrierId]);
+
   const [showResetModal, setShowResetModal] = useState(false);
   const [currentAdminPw, setCurrentAdminPw] = useState('');
   const [newAdminPw, setNewAdminPw] = useState('');
@@ -76,6 +120,65 @@ export const SuperAdminCMS: React.FC = () => {
     });
   };
 
+  const handleSaveCarrierBranding = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedBrandingCarrierId) {
+      showToast('ERROR', 'No Carrier Selected', 'Select a carrier before saving branding.');
+      return;
+    }
+    setSavingCarrierBranding(true);
+    try {
+      await updateCarrierBranding(selectedBrandingCarrierId, {
+        brandName: carrierBrandName.trim(),
+        logoUrl: carrierLogoUrl.trim(),
+        primaryColor: carrierPrimaryColor,
+        accentColor: carrierAccentColor,
+      });
+    } finally {
+      setSavingCarrierBranding(false);
+    }
+  };
+
+  const handleCreateCarrier = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreatedInviteUrl('');
+
+    if (!newCarrier.companyName.trim() || !newCarrier.ownerName.trim() || !newCarrier.ownerEmail.trim()) {
+      showToast('ERROR', 'Required Fields Missing', 'Company name, owner name, and owner email are required.');
+      return;
+    }
+
+    setCreatingCarrier(true);
+    try {
+      const result = await createCarrierAndInviteOwner({
+        ...newCarrier,
+        companyName: newCarrier.companyName.trim(),
+        ownerName: newCarrier.ownerName.trim(),
+        ownerEmail: newCarrier.ownerEmail.trim().toLowerCase(),
+      });
+
+      if (result.ok) {
+        setCreatedInviteUrl(result.inviteUrl || '');
+        setCreatedInviteEmailSent(Boolean(result.emailSent));
+        setNewCarrier({
+          companyName: '',
+          ownerName: '',
+          ownerEmail: '',
+          phone: '',
+          dotNumber: '',
+          mcNumber: '',
+          address: '',
+          city: '',
+          state: '',
+          zip: '',
+          fleetSize: '1 Power Unit',
+          businessType: 'OWNER_OPERATOR_FLEET',
+        });
+      }
+    } finally {
+      setCreatingCarrier(false);
+    }
+  };
   const integrationsList = [
     {
       name: 'SQLite WAL Persistent Database',
@@ -255,6 +358,13 @@ export const SuperAdminCMS: React.FC = () => {
           <span>SaaS Billing, Plans & Webhooks</span>
         </button>
         <button
+          onClick={() => setActiveTab('carriers')}
+          className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors ${
+            activeTab === 'carriers' ? 'bg-amber-500 text-slate-950' : 'bg-slate-900 text-slate-300 hover:text-white'
+          }`}
+        >
+          Create / Provision Carrier
+        </button>        <button
           onClick={() => setActiveTab('branding')}
           className={`px-4 py-2 text-xs font-bold rounded-lg transition-colors ${
             activeTab === 'branding' ? 'bg-amber-500 text-slate-950' : 'bg-slate-900 text-slate-300 hover:text-white'
@@ -282,9 +392,117 @@ export const SuperAdminCMS: React.FC = () => {
 
       {/* Tab 0: SaaS Billing Control */}
       {activeTab === 'billing' && <SuperAdminBillingControl />}
+      {/* Manual Carrier Provisioning */}
+      {activeTab === 'carriers' && (
+        <div className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-5">
+          <div>
+            <h3 className="text-lg font-extrabold text-white">Create Carrier Workspace</h3>
+            <p className="text-xs text-slate-400 mt-1">
+              Create a separate carrier workspace and invite its owner to set a password.
+            </p>
+          </div>
+
+          <form onSubmit={handleCreateCarrier} className="space-y-5">
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              {[
+                { key: 'companyName', label: 'Company Name *', required: true },
+                { key: 'ownerName', label: 'Owner Full Name *', required: true },
+                { key: 'ownerEmail', label: 'Owner Email *', required: true },
+                { key: 'phone', label: 'Phone Number' },
+                { key: 'dotNumber', label: 'USDOT Number' },
+                { key: 'mcNumber', label: 'MC Number' },
+                { key: 'address', label: 'Street Address' },
+                { key: 'city', label: 'City' },
+                { key: 'state', label: 'State' },
+                { key: 'zip', label: 'ZIP Code' },
+              ].map((field) => (
+                <label key={field.key} className="block space-y-1.5">
+                  <span className="text-xs font-semibold text-slate-300">{field.label}</span>
+                  <input
+                    type="text"
+                    required={field.required}
+                    value={newCarrier[field.key as keyof typeof newCarrier]}
+                    onChange={(e) => setNewCarrier((prev) => ({
+                      ...prev,
+                      [field.key]: e.target.value,
+                    }))}
+                    className="w-full px-3 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm outline-none focus:border-amber-500"
+                  />
+                </label>
+              ))}
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-semibold text-slate-300">Fleet Size</span>
+                <select
+                  value={newCarrier.fleetSize}
+                  onChange={(e) => setNewCarrier((prev) => ({ ...prev, fleetSize: e.target.value }))}
+                  className="w-full px-3 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm"
+                >
+                  {['1 Power Unit', '2-5 Power Units', '6-10 Power Units', '11-25 Power Units', '26-50 Power Units', '51+ Power Units'].map((size) => (
+                    <option key={size} value={size}>{size}</option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-semibold text-slate-300">Business Type</span>
+                <select
+                  value={newCarrier.businessType}
+                  onChange={(e) => setNewCarrier((prev) => ({ ...prev, businessType: e.target.value }))}
+                  className="w-full px-3 py-2.5 bg-slate-950 border border-slate-700 rounded-xl text-white text-sm"
+                >
+                  <option value="OWNER_OPERATOR_FLEET">Owner Operator / Fleet</option>
+                  <option value="MOTOR_CARRIER">Motor Carrier</option>
+                  <option value="FLEET">Fleet</option>
+                </select>
+              </label>
+            </div>
+
+            <div className="flex justify-end border-t border-slate-800 pt-4">
+              <button
+                type="submit"
+                disabled={creatingCarrier}
+                className="px-6 py-3 rounded-xl bg-amber-500 text-slate-950 font-extrabold text-xs hover:bg-amber-400 disabled:opacity-50"
+              >
+                {creatingCarrier ? 'Creating Carrier...' : 'Create Carrier & Invite Owner'}
+              </button>
+            </div>
+          </form>
+
+          {createdInviteUrl && (
+            <div className="border border-emerald-700/50 bg-emerald-950/20 rounded-xl p-4 space-y-3">
+              <h4 className="text-sm font-bold text-emerald-300">Carrier Workspace Created</h4>
+              <p className="text-xs text-slate-300">
+                {createdInviteEmailSent
+                  ? 'The owner invitation email was sent successfully.'
+                  : 'Email was not sent. Share this invitation link with the owner manually.'}
+              </p>
+              <label className="block text-xs text-slate-400">Owner Invitation Link</label>
+              <input
+                readOnly
+                value={createdInviteUrl}
+                onFocus={(e) => e.currentTarget.select()}
+                className="w-full px-3 py-2.5 bg-slate-950 border border-slate-700 rounded-lg text-white text-xs"
+              />
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard.writeText(createdInviteUrl)
+                    .then(() => showToast('SUCCESS', 'Link Copied', 'Invitation link copied to clipboard.'))
+                    .catch(() => showToast('ERROR', 'Copy Failed', 'Select and copy the invitation link manually.'));
+                }}
+                className="px-4 py-2 rounded-lg bg-slate-800 border border-slate-700 text-white text-xs font-bold hover:bg-slate-700"
+              >
+                Copy Invitation Link
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Tab 1: Branding CMS */}
       {activeTab === 'branding' && (
+        <>
         <form onSubmit={handleSaveCMS} className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4 text-xs">
           <div className="border-b border-slate-800 pb-3">
             <h3 className="text-sm font-bold text-white">Dynamic Business & CMS Customization</h3>
@@ -364,7 +582,51 @@ export const SuperAdminCMS: React.FC = () => {
               <span>Save CMS Changes</span>
             </button>
           </div>
+
         </form>
+        <form onSubmit={handleSaveCarrierBranding} className="bg-slate-900 border border-slate-800 rounded-2xl p-6 shadow-xl space-y-4 text-xs">
+          <div className="border-b border-slate-800 pb-3">
+            <h3 className="text-sm font-bold text-white">Carrier White-Label Branding</h3>
+            <p className="text-slate-400">Set each carrier brand name, logo, and colors independently.</p>
+          </div>
+          {carriers.length === 0 ? (
+            <p className="text-amber-300">No carrier accounts are available yet.</p>
+          ) : (
+            <>
+              <div>
+                <label className="block text-slate-400 font-medium mb-1">Select Carrier</label>
+                <select value={selectedBrandingCarrierId} onChange={(e) => setSelectedBrandingCarrierId(e.target.value)} className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white">
+                  {carriers.map((carrier) => <option key={carrier.id} value={carrier.id}>{carrier.name}</option>)}
+                </select>
+              </div>
+              <div>
+                <label className="block text-slate-400 font-medium mb-1">Brand Name</label>
+                <input type="text" required maxLength={80} value={carrierBrandName} onChange={(e) => setCarrierBrandName(e.target.value)} className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white" />
+              </div>
+              <div>
+                <label className="block text-slate-400 font-medium mb-1">Logo URL (HTTPS)</label>
+                <input type="text" maxLength={2048} value={carrierLogoUrl} onChange={(e) => setCarrierLogoUrl(e.target.value)} placeholder="https://example.com/logo.png" className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-white" />
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-slate-400 font-medium mb-1">Primary Color</label>
+                  <div className="flex items-center gap-3"><input type="color" value={carrierPrimaryColor} onChange={(e) => setCarrierPrimaryColor(e.target.value)} className="h-10 w-16 rounded bg-slate-950 border border-slate-700" /><span className="text-white">{carrierPrimaryColor}</span></div>
+                </div>
+                <div>
+                  <label className="block text-slate-400 font-medium mb-1">Accent Color</label>
+                  <div className="flex items-center gap-3"><input type="color" value={carrierAccentColor} onChange={(e) => setCarrierAccentColor(e.target.value)} className="h-10 w-16 rounded bg-slate-950 border border-slate-700" /><span className="text-white">{carrierAccentColor}</span></div>
+                </div>
+              </div>
+              <div className="flex justify-end border-t border-slate-800 pt-4">
+                <button type="submit" disabled={savingCarrierBranding || carriers.length === 0} className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-bold rounded-lg flex items-center gap-2">
+                  <Save size={14} />
+                  {savingCarrierBranding ? 'Saving Branding...' : 'Save Carrier Branding'}
+                </button>
+              </div>
+            </>
+          )}
+        </form>
+        </>
       )}
 
       {/* Tab 2: Integrations */}

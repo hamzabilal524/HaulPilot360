@@ -359,7 +359,6 @@ export const DispatchCenter: React.FC = () => {
         fileName: file.name,
         mimeType: file.type || 'application/octet-stream',
         fileBase64: base64,
-        verified: true,
       });
     };
     reader.readAsDataURL(file);

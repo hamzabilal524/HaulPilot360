@@ -13,7 +13,6 @@ import {
   KeyRound,
 } from 'lucide-react';
 import { useTrucking } from '../../context/TruckingContext';
-import { CarrierAccount } from '../../types/trucking';
 import { ConfirmationModal } from '../common/ConfirmationModal';
 import { PasswordInput } from '../common/PasswordInput';
 
@@ -34,7 +33,6 @@ export const CustomerBillingPortal: React.FC = () => {
     showToast,
   } = useTrucking();
 
-  const [billingCycle, setBillingCycle] = useState<'MONTHLY' | 'ANNUAL'>(activeCarrier.billingCycle);
   const [discountCode, setDiscountCode] = useState('');
   const [appliedDiscount, setAppliedDiscount] = useState<{ code: string; percentOff: number } | null>(null);
   const [checkoutNotice, setCheckoutNotice] = useState<string | null>(null);
@@ -71,11 +69,24 @@ export const CustomerBillingPortal: React.FC = () => {
   }, [activeCarrier.id]);
 
   const currentPlan =
-    subscriptionPlans.find((p) => p.id === activeCarrier.planId) || subscriptionPlans[0];
+    subscriptionPlans.find((p) => p.id === activeCarrier.planId) ||
+    subscriptionPlans.find((p) => p.id === 'PER_TRUCK') ||
+    subscriptionPlans[0];
 
-  const handleCheckoutPlan = async (planId: CarrierAccount['planId']) => {
+  const activeTruckCount = trucks.filter((truck) => truck.status === 'ACTIVE').length;
+  const monthlyEstimate = activeTruckCount * 10;
+  const discountedMonthlyEstimate = appliedDiscount
+    ? Number((monthlyEstimate * (1 - appliedDiscount.percentOff / 100)).toFixed(2))
+    : monthlyEstimate;
+
+  const handleCheckoutPlan = async () => {
+    if (activeTruckCount < 1) {
+      setCheckoutNotice('Add at least one active truck before activating your subscription.');
+      return;
+    }
+
     setCheckoutNotice(null);
-    const res = await startStripeCheckout(planId, billingCycle, appliedDiscount?.code);
+    const res = await startStripeCheckout('PER_TRUCK', 'MONTHLY', appliedDiscount?.code);
     if (!res.ok) {
       setCheckoutNotice(res.error || 'Stripe Checkout unavailable.');
       showToast('WARNING', 'Stripe Checkout Unavailable', res.error || 'Configure Stripe API keys on server.');
@@ -233,7 +244,7 @@ export const CustomerBillingPortal: React.FC = () => {
         <div className="p-5 rounded-2xl bg-[#101C2C] border border-slate-800 space-y-2">
           <div className="text-[11px] uppercase tracking-wider text-slate-400 font-bold">Power Units Used</div>
           <div className="text-2xl font-black font-mono text-white tabular-nums">
-            {trucks.length} / {isUnlimitedTrucks ? 'Unlimited' : currentPlan?.maxTrucks ?? 0}
+            {activeTruckCount} active / {isUnlimitedTrucks ? 'Unlimited' : currentPlan?.maxTrucks ?? 0}
           </div>
           {!isUnlimitedTrucks && (
             <div className="h-2 rounded-full bg-slate-900 overflow-hidden">
@@ -266,17 +277,17 @@ export const CustomerBillingPortal: React.FC = () => {
           <div className="text-[11px] text-slate-400 font-mono">
             {activeCarrier.currentPeriodEnd
               ? `Renews/Ends: ${new Date(activeCarrier.currentPeriodEnd).toLocaleDateString()}`
-              : `${activeCarrier.trialDaysRemaining} trial days remaining`}
+              : 'Monthly billing: $10 per active truck'}
           </div>
         </div>
       </div>
 
-      {/* Plans Upgrade Grid */}
+      {/* Per-Truck Subscription */}
       <div className="p-6 rounded-3xl bg-[#101C2C] border border-slate-800 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-800 pb-4">
           <div>
-            <h2 className="text-base font-extrabold text-white">Subscription Plans & Promo Codes</h2>
-            <p className="text-xs text-slate-400">Select a paid tier to launch verified Stripe Hosted Checkout.</p>
+            <h2 className="text-base font-extrabold text-white">Monthly Truck Subscription</h2>
+            <p className="text-xs text-slate-400">One simple price. Drivers are included at no extra charge.</p>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
@@ -293,69 +304,61 @@ export const CustomerBillingPortal: React.FC = () => {
             >
               Apply
             </button>
-            <div className="flex items-center p-1 rounded-xl bg-slate-950 border border-slate-800 text-xs">
-              <button
-                onClick={() => setBillingCycle('MONTHLY')}
-                className={`px-3 py-1 rounded-lg font-bold ${billingCycle === 'MONTHLY' ? 'bg-[#F28C28] text-black' : 'text-slate-400'}`}
-              >
-                Monthly
-              </button>
-              <button
-                onClick={() => setBillingCycle('ANNUAL')}
-                className={`px-3 py-1 rounded-lg font-bold ${billingCycle === 'ANNUAL' ? 'bg-emerald-500 text-black' : 'text-slate-400'}`}
-              >
-                Annual
-              </button>
-            </div>
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-3">
-          {subscriptionPlans.map((plan) => {
-            const isCurrent = activeCarrier.planId === plan.id;
-            const raw = billingCycle === 'ANNUAL' ? plan.annualPrice : plan.monthlyPrice;
-            const price = appliedDiscount ? Number((raw * (1 - appliedDiscount.percentOff / 100)).toFixed(2)) : raw;
-            return (
-              <div
-                key={plan.id}
-                className={`p-4 rounded-2xl border flex flex-col justify-between space-y-3 ${
-                  isCurrent ? 'bg-[#F28C28]/10 border-[#F28C28]' : 'bg-slate-950 border-slate-800'
-                }`}
-              >
-                <div>
-                  <div className="font-bold text-white text-sm">{plan.name}</div>
-                  <div className="font-mono text-2xl font-black text-white mt-1 tabular-nums">
-                    ${price}
-                    <span className="text-[11px] font-normal text-slate-400">
-                      {price === 0 ? ' free' : billingCycle === 'ANNUAL' ? '/yr' : '/mo'}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-slate-400 mt-1">
-                    {plan.maxTrucks >= 999 ? 'Unlimited Trucks' : `${plan.maxTrucks} Trucks`} ·{' '}
-                    {plan.maxDrivers >= 999 ? 'Unlimited Drivers' : `${plan.maxDrivers} Drivers`}
-                  </div>
-                </div>
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
+            <div className="text-sm font-bold text-white">Per Truck</div>
+            <div className="font-mono text-3xl font-black text-white">
+              $10 <span className="text-xs font-normal text-slate-400">/ active truck / month</span>
+            </div>
+            <ul className="text-xs text-slate-300 space-y-2">
+              <li>• Unlimited drivers included</li>
+              <li>• Monthly billing only</li>
+              <li>• Only ACTIVE trucks are billed</li>
+              <li>• No free trial</li>
+            </ul>
+          </div>
 
-                {price > 0 ? (
-                  <button
-                    onClick={() => handleCheckoutPlan(plan.id)}
-                    className="w-full py-2 rounded-xl bg-[#F28C28] hover:bg-[#FFAA4C] text-black font-black text-xs flex items-center justify-center gap-1.5"
-                  >
-                    <Lock className="w-3.5 h-3.5" />
-                    <span>{isCurrent ? 'Renew via Stripe' : 'Select via Stripe'}</span>
-                  </button>
-                ) : (
-                  <div className="text-[11px] font-mono text-slate-400 py-2 text-center border border-slate-800 rounded-xl">
-                    {isCurrent ? 'Current Trial Plan' : 'Trial Tier'}
-                  </div>
-                )}
+          <div className="p-5 rounded-2xl bg-slate-950 border border-slate-800 space-y-3">
+            <div className="text-[11px] uppercase tracking-wider text-slate-400 font-bold">
+              Estimated Monthly Total
+            </div>
+            <div className="font-mono text-3xl font-black text-white">
+              ${discountedMonthlyEstimate.toFixed(2)}
+            </div>
+            <div className="text-xs text-slate-400">
+              {activeTruckCount} active truck(s) × $10/month
+            </div>
+
+            {appliedDiscount && (
+              <div className="text-xs text-emerald-400">
+                {appliedDiscount.percentOff}% discount applied
               </div>
-            );
-          })}
-        </div>
-      </div>
+            )}
 
-      {/* Team Members & RBAC */}
+            {activeTruckCount === 0 && (
+              <div className="text-xs text-amber-300">
+                Add at least one active truck before activating billing.
+              </div>
+            )}
+
+            <button
+              onClick={handleCheckoutPlan}
+              disabled={activeTruckCount < 1}
+              className="w-full py-3 rounded-xl bg-[#F28C28] hover:bg-[#FFAA4C] disabled:opacity-40 disabled:cursor-not-allowed text-black font-black text-xs flex items-center justify-center gap-1.5"
+            >
+              <Lock className="w-3.5 h-3.5" />
+              <span>
+                {activeTruckCount > 0
+                  ? 'Continue to Secure Monthly Checkout'
+                  : 'Add an Active Truck First'}
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>      {/* Team Members & RBAC */}
       <div className="p-6 rounded-3xl bg-[#101C2C] border border-slate-800 space-y-4">
         <div className="border-b border-slate-800 pb-3 flex items-center justify-between">
           <div>

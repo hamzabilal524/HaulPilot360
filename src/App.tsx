@@ -7,6 +7,7 @@ import { NotificationToast } from './components/common/NotificationToast';
 import { TruckOpeningExperience } from './components/common/TruckOpeningExperience';
 import { SubscriptionLockModal } from './components/common/SubscriptionLockModal';
 import { PublicWebsite } from './components/public/PublicWebsite';
+import { InstallPage } from './components/public/InstallPage';
 import { CustomerRegistrationModal } from './components/auth/CustomerRegistrationModal';
 import { AuthModal } from './components/auth/AuthModal';
 import { OfflineIndicator } from './components/common/OfflineIndicator';
@@ -43,7 +44,10 @@ const AppContent: React.FC = () => {
   const { role, authUser, isLoadingWorkspace, openAuthModal, setRegistrationModalOpen, setRole } = useTrucking();
 
   if (role === 'PUBLIC') {
-    return (
+  if (window.location.pathname.replace(/\/+$/, '') === '/install') {
+    return <InstallPage />;
+  }
+  return (
       <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans transition-colors">
         <DemoQuotaBanner />
         <Navbar />

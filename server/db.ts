@@ -1,15 +1,21 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import crypto from 'node:crypto';
-import { DatabaseSync, backup } from 'node:sqlite';
-import { INITIAL_CMS_CONFIG, SUBSCRIPTION_PLANS } from '../src/data/platformDefaults.ts';
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
+import { DatabaseSync, backup } from "node:sqlite";
+import {
+  INITIAL_CMS_CONFIG,
+  SUBSCRIPTION_PLANS,
+} from "../src/data/platformDefaults.ts";
 
-const DATA_DIR = process.env.VERCEL
-  ? path.join('/tmp', 'haulpilot-data')
-  : path.resolve('data');
-export const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
-export const BACKUPS_DIR = path.join(DATA_DIR, 'backups');
-const DB_PATH = path.join(DATA_DIR, 'haulpilot.db');
+const DATA_DIR =
+  process.env.NODE_ENV === "test" && process.env.HAULPILOT_TEST_DATA_DIR?.trim()
+    ? path.resolve(process.env.HAULPILOT_TEST_DATA_DIR)
+    : process.env.VERCEL
+      ? path.join("/tmp", "haulpilot-data")
+      : path.resolve("data");
+export const UPLOADS_DIR = path.join(DATA_DIR, "uploads");
+export const BACKUPS_DIR = path.join(DATA_DIR, "backups");
+const DB_PATH = path.join(DATA_DIR, "haulpilot.db");
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
@@ -20,8 +26,8 @@ export const db = new DatabaseSync(DB_PATH, {
   enableForeignKeyConstraints: true,
 });
 
-db.exec('PRAGMA journal_mode = WAL;');
-db.exec('PRAGMA foreign_keys = ON;');
+db.exec("PRAGMA journal_mode = WAL;");
+db.exec("PRAGMA foreign_keys = ON;");
 
 export function initDatabase(): void {
   db.exec(`
@@ -38,10 +44,10 @@ export function initDatabase(): void {
       email TEXT NOT NULL,
       fleet_size TEXT NOT NULL DEFAULT '1 Power Unit',
       business_type TEXT NOT NULL DEFAULT 'OWNER_OPERATOR_FLEET',
-      plan_id TEXT NOT NULL DEFAULT 'FREE_TRIAL',
-      subscription_status TEXT NOT NULL DEFAULT 'TRIALING',
-      billing_cycle TEXT NOT NULL DEFAULT 'MONTHLY',
-      trial_days_remaining INTEGER NOT NULL DEFAULT 14,
+      plan_id TEXT NOT NULL DEFAULT 'PER_TRUCK',
+subscription_status TEXT NOT NULL DEFAULT 'PENDING',
+billing_cycle TEXT NOT NULL DEFAULT 'MONTHLY',
+trial_days_remaining INTEGER NOT NULL DEFAULT 0,
       owner_name TEXT NOT NULL,
       subscription_id TEXT,
       stripe_customer_id TEXT,
@@ -323,6 +329,22 @@ export function initDatabase(): void {
     );
     CREATE INDEX IF NOT EXISTS idx_documents_carrier ON documents(carrier_id);
 
+
+    CREATE TABLE IF NOT EXISTS document_storage_cleanup (
+      id TEXT PRIMARY KEY,
+      carrier_id TEXT NOT NULL,
+      storage_key TEXT NOT NULL UNIQUE,
+      status TEXT NOT NULL DEFAULT 'PENDING' CHECK(status IN ('PENDING','PROCESSING','FAILED')),
+      attempts INTEGER NOT NULL DEFAULT 0,
+      next_attempt_at TEXT NOT NULL,
+      lease_until TEXT,
+      last_error TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_document_cleanup_due ON document_storage_cleanup(status, next_attempt_at);
+    CREATE INDEX IF NOT EXISTS idx_document_cleanup_carrier ON document_storage_cleanup(carrier_id);
+
     CREATE TABLE IF NOT EXISTS invoices (
       id TEXT PRIMARY KEY,
       carrier_id TEXT NOT NULL REFERENCES carriers(id) ON DELETE CASCADE,
@@ -443,7 +465,7 @@ export function initDatabase(): void {
       employee_limit INTEGER NOT NULL DEFAULT 10,
       storage_limit_gb INTEGER NOT NULL DEFAULT 25,
       gps_access INTEGER NOT NULL DEFAULT 1,
-      trial_period_days INTEGER NOT NULL DEFAULT 14,
+      trial_period_days INTEGER NOT NULL DEFAULT 0,
       custom_pricing INTEGER NOT NULL DEFAULT 0,
       stripe_monthly_price_id TEXT,
       stripe_annual_price_id TEXT,
@@ -564,34 +586,83 @@ export function initDatabase(): void {
     );
   `);
 
-  ensureColumnExists('users', 'token_version', 'INTEGER NOT NULL DEFAULT 1');
-  ensureColumnExists('loads', 'settlement_id', 'TEXT');
-  ensureColumnExists('loads', 'route_distance_meters', 'INTEGER');
-  ensureColumnExists('loads', 'route_duration_sec', 'INTEGER');
-  ensureColumnExists('loads', 'route_polyline', 'TEXT');
-  ensureColumnExists('loads', 'dispatcher_id', 'TEXT');
-  ensureColumnExists('loads', 'dispatcher_name', 'TEXT');
-  ensureColumnExists('loads', 'commission_rate_percent', 'REAL NOT NULL DEFAULT 8');
-  ensureColumnExists('loads', 'archived', 'INTEGER NOT NULL DEFAULT 0');
-  ensureColumnExists('loads', 'updated_at', 'TEXT');
-  ensureColumnExists('expenses', 'settlement_id', 'TEXT');
-  ensureColumnExists('subscription_plans', 'is_active', 'INTEGER NOT NULL DEFAULT 1');
-  ensureColumnExists('trucks', 'registration_expiry', "TEXT NOT NULL DEFAULT ''");
-  ensureColumnExists('trucks', 'insurance_policy_ref', "TEXT NOT NULL DEFAULT ''");
-  ensureColumnExists('invoices', 'paid_amount', 'REAL NOT NULL DEFAULT 0');
+  ensureColumnExists("users", "token_version", "INTEGER NOT NULL DEFAULT 1");
+  ensureColumnExists("email_tokens", "attempts", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumnExists("carriers", "brand_name", "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists("carriers", "logo_url", "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(
+    "carriers",
+    "primary_color",
+    "TEXT NOT NULL DEFAULT '#101C2C'",
+  );
+  ensureColumnExists(
+    "carriers",
+    "accent_color",
+    "TEXT NOT NULL DEFAULT '#2563EB'",
+  );
+  ensureColumnExists("carriers", "subdomain", "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists("carriers", "custom_domain", "TEXT NOT NULL DEFAULT ''");
+  ensureColumnExists(
+    "carriers",
+    "white_label_enabled",
+    "INTEGER NOT NULL DEFAULT 0",
+  );
+  ensureColumnExists(
+    "carriers",
+    "branding_mode",
+    "TEXT NOT NULL DEFAULT 'SHARED'",
+  );
+  ensureColumnExists("loads", "settlement_id", "TEXT");
+  ensureColumnExists("loads", "route_distance_meters", "INTEGER");
+  ensureColumnExists("loads", "route_duration_sec", "INTEGER");
+  ensureColumnExists("loads", "route_polyline", "TEXT");
+  ensureColumnExists("loads", "dispatcher_id", "TEXT");
+  ensureColumnExists("loads", "dispatcher_name", "TEXT");
+  ensureColumnExists(
+    "loads",
+    "commission_rate_percent",
+    "REAL NOT NULL DEFAULT 8",
+  );
+  ensureColumnExists("loads", "archived", "INTEGER NOT NULL DEFAULT 0");
+  ensureColumnExists("loads", "updated_at", "TEXT");
+  ensureColumnExists("expenses", "settlement_id", "TEXT");
+  ensureColumnExists(
+    "subscription_plans",
+    "is_active",
+    "INTEGER NOT NULL DEFAULT 1",
+  );
+  ensureColumnExists(
+    "trucks",
+    "registration_expiry",
+    "TEXT NOT NULL DEFAULT ''",
+  );
+  ensureColumnExists(
+    "trucks",
+    "insurance_policy_ref",
+    "TEXT NOT NULL DEFAULT ''",
+  );
+  ensureColumnExists("invoices", "paid_amount", "REAL NOT NULL DEFAULT 0");
 
   seedPlatformDefaults();
 }
 
-function ensureColumnExists(tableName: string, columnName: string, columnDef: string): void {
-  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+function ensureColumnExists(
+  tableName: string,
+  columnName: string,
+  columnDef: string,
+): void {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
+    name: string;
+  }>;
   if (!cols.some((c) => c.name === columnName)) {
     db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${columnDef}`);
   }
 }
 
 function seedPlatformDefaults(): void {
-  const existingPlans = db.prepare('SELECT COUNT(*) AS count FROM subscription_plans').get() as { count: number };
+  const existingPlans = db
+    .prepare("SELECT COUNT(*) AS count FROM subscription_plans")
+    .get() as { count: number };
   if (existingPlans.count === 0) {
     const insertPlan = db.prepare(`
       INSERT INTO subscription_plans (
@@ -612,43 +683,95 @@ function seedPlatformDefaults(): void {
         plan.employeeLimit ?? 10,
         plan.storageLimitGb ?? 25,
         plan.gpsAccess === false ? 0 : 1,
-        plan.trialPeriodDays ?? 14,
+        plan.trialPeriodDays ?? 0,
         plan.customPricing ? 1 : 0,
         JSON.stringify(plan.includedFeatures),
         plan.description,
-        plan.isPopular ? 1 : 0
+        plan.isPopular ? 1 : 0,
       );
     }
   }
 
-  const existingCms = db.prepare('SELECT value_json FROM cms_config WHERE key = ?').get('platform') as
-    | { value_json: string }
-    | undefined;
+  db.prepare("UPDATE subscription_plans SET is_active = 0 WHERE id <> ?").run(
+    "PER_TRUCK",
+  );
+  db.prepare('UPDATE subscription_plans SET trial_period_days = 0').run();
+
+  db.prepare(
+    `
+    INSERT INTO subscription_plans (
+      id, name, monthly_price, annual_price, max_drivers, max_trucks,
+      trailer_limit, employee_limit, storage_limit_gb, gps_access,
+      trial_period_days, custom_pricing, included_features_json, description, is_popular, is_active
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name, monthly_price = excluded.monthly_price, annual_price = excluded.annual_price,
+      max_drivers = excluded.max_drivers, max_trucks = excluded.max_trucks,
+      trailer_limit = excluded.trailer_limit, employee_limit = excluded.employee_limit,
+      storage_limit_gb = excluded.storage_limit_gb, gps_access = excluded.gps_access,
+      trial_period_days = excluded.trial_period_days, custom_pricing = excluded.custom_pricing,
+      included_features_json = excluded.included_features_json, description = excluded.description,
+      is_popular = excluded.is_popular, is_active = 1
+  `,
+  ).run(
+    "PER_TRUCK",
+    "Per Truck",
+    10,
+    0,
+    999999,
+    999999,
+    999999,
+    999999,
+    1000,
+    1,
+    0,
+    0,
+    JSON.stringify([
+      "Unlimited Drivers",
+      "Unlimited Truck Registration",
+      "Dispatch, Loads & Driver Mobile App",
+      "Fleet GPS, HOS, DVIR & Compliance Tools",
+      "IFTA, Maintenance, Invoicing & Settlements",
+      "One monthly charge per active truck",
+    ]),
+    "$10 per active truck per month. Drivers are included at no additional charge.",
+    1,
+  );
+  const existingCms = db
+    .prepare("SELECT value_json FROM cms_config WHERE key = ?")
+    .get("platform") as { value_json: string } | undefined;
   if (!existingCms) {
-    db.prepare('INSERT INTO cms_config (key, value_json) VALUES (?, ?)').run(
-      'platform',
-      JSON.stringify(INITIAL_CMS_CONFIG)
+    db.prepare("INSERT INTO cms_config (key, value_json) VALUES (?, ?)").run(
+      "platform",
+      JSON.stringify(INITIAL_CMS_CONFIG),
     );
   }
 
-  const adminEmail = process.env.SUPER_ADMIN_EMAIL?.trim().toLowerCase() || '';
-  const adminPassword = process.env.SUPER_ADMIN_PASSWORD?.trim() || '';
-  const isValidAdminEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail) && !/^MY_[A-Z0-9_]+$/i.test(adminEmail);
-  const isValidAdminPass = adminPassword.length >= 8 && !/^MY_[A-Z0-9_]+$/i.test(adminPassword);
+  const adminEmail = process.env.SUPER_ADMIN_EMAIL?.trim().toLowerCase() || "";
+  const adminPassword = process.env.SUPER_ADMIN_PASSWORD?.trim() || "";
+  const isValidAdminEmail =
+    /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(adminEmail) &&
+    !/^MY_[A-Z0-9_]+$/i.test(adminEmail);
+  const isValidAdminPass =
+    adminPassword.length >= 8 && !/^MY_[A-Z0-9_]+$/i.test(adminPassword);
   if (isValidAdminEmail && isValidAdminPass) {
-    const existingAdmin = db.prepare('SELECT id FROM users WHERE email = ?').get(adminEmail);
+    const existingAdmin = db
+      .prepare("SELECT id FROM users WHERE email = ?")
+      .get(adminEmail);
     if (!existingAdmin) {
-      const salt = crypto.randomBytes(16).toString('hex');
-      const hash = crypto.scryptSync(adminPassword, salt, 64).toString('hex');
-      db.prepare(`
+      const salt = crypto.randomBytes(16).toString("hex");
+      const hash = crypto.scryptSync(adminPassword, salt, 64).toString("hex");
+      db.prepare(
+        `
         INSERT INTO users (id, carrier_id, name, email, password_hash, role, portal_role, email_verified, is_active, created_at)
         VALUES (?, NULL, ?, ?, ?, 'SUPER_ADMIN', 'SUPER_ADMIN', 1, 1, ?)
-      `).run(
-        'usr-' + crypto.randomUUID(),
-        'Platform Super Admin',
+      `,
+      ).run(
+        "usr-" + crypto.randomUUID(),
+        "Platform Super Admin",
         adminEmail,
         `scrypt$${salt}$${hash}`,
-        new Date().toISOString()
+        new Date().toISOString(),
       );
     }
   }
@@ -658,54 +781,56 @@ function seedPlatformDefaults(): void {
 export function nextSequenceId(
   carrierId: string,
   prefix:
-    | 'HP-DRV'
-    | 'HP-TRK'
-    | 'HP-TRL'
-    | 'HP-LD'
-    | 'HP-DSP'
-    | 'HP-INV'
-    | 'HP-PAY'
-    | 'HP-EXP'
-    | 'HP-MNT'
-    | 'HP-BRK'
+    | "HP-DRV"
+    | "HP-TRK"
+    | "HP-TRL"
+    | "HP-LD"
+    | "HP-DSP"
+    | "HP-INV"
+    | "HP-PAY"
+    | "HP-EXP"
+    | "HP-MNT"
+    | "HP-BRK",
 ): string {
   let nextVal = 1;
-  db.exec('BEGIN IMMEDIATE');
+  db.exec("BEGIN IMMEDIATE");
   try {
     const row = db
-      .prepare('SELECT last_value FROM carrier_sequences WHERE carrier_id = ? AND seq_key = ?')
+      .prepare(
+        "SELECT last_value FROM carrier_sequences WHERE carrier_id = ? AND seq_key = ?",
+      )
       .get(carrierId, prefix) as { last_value: number } | undefined;
 
     if (row) {
       nextVal = row.last_value + 1;
-      db.prepare('UPDATE carrier_sequences SET last_value = ? WHERE carrier_id = ? AND seq_key = ?').run(
-        nextVal,
-        carrierId,
-        prefix
-      );
+      db.prepare(
+        "UPDATE carrier_sequences SET last_value = ? WHERE carrier_id = ? AND seq_key = ?",
+      ).run(nextVal, carrierId, prefix);
     } else {
       nextVal = 1;
-      db.prepare('INSERT INTO carrier_sequences (carrier_id, seq_key, last_value) VALUES (?, ?, ?)').run(
-        carrierId,
-        prefix,
-        nextVal
-      );
+      db.prepare(
+        "INSERT INTO carrier_sequences (carrier_id, seq_key, last_value) VALUES (?, ?, ?)",
+      ).run(carrierId, prefix, nextVal);
     }
-    db.exec('COMMIT');
+    db.exec("COMMIT");
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      db.exec("ROLLBACK");
     } catch {
       // ignore rollback error
     }
     throw err;
   }
 
-  return `${prefix}-${String(nextVal).padStart(4, '0')}`;
+  return `${prefix}-${String(nextVal).padStart(4, "0")}`;
 }
 
-export async function createDatabaseBackup(): Promise<{ fileName: string; filePath: string; sizeBytes: number }> {
-  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+export async function createDatabaseBackup(): Promise<{
+  fileName: string;
+  filePath: string;
+  sizeBytes: number;
+}> {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
   const fileName = `haulpilot-backup-${stamp}.db`;
   const filePath = path.join(BACKUPS_DIR, fileName);
   await backup(db, filePath);
@@ -714,45 +839,45 @@ export async function createDatabaseBackup(): Promise<{ fileName: string; filePa
 }
 
 export function resetOperationalDataClean(): void {
-  db.exec('BEGIN IMMEDIATE');
+  db.exec("BEGIN IMMEDIATE");
   try {
     const tablesToClear = [
-      'quickbooks_sync_logs',
-      'messages',
-      'brokers',
-      'renewals',
-      'insurance_policies',
-      'factoring_schedules',
-      'invoice_payments',
-      'invoices',
-      'documents',
-      'settlements',
-      'maintenance_orders',
-      'expenses',
-      'fuel_records',
-      'dvir_inspections',
-      'hos_logs',
-      'loads',
-      'trailers',
-      'gps_history',
-      'trucks',
-      'drivers',
-      'carrier_sequences',
-      'payment_transactions',
-      'webhook_events',
-      'invitations',
-      'email_tokens',
-      'audit_logs',
+      "quickbooks_sync_logs",
+      "messages",
+      "brokers",
+      "renewals",
+      "insurance_policies",
+      "factoring_schedules",
+      "invoice_payments",
+      "invoices",
+      "documents",
+      "settlements",
+      "maintenance_orders",
+      "expenses",
+      "fuel_records",
+      "dvir_inspections",
+      "hos_logs",
+      "loads",
+      "trailers",
+      "gps_history",
+      "trucks",
+      "drivers",
+      "carrier_sequences",
+      "payment_transactions",
+      "webhook_events",
+      "invitations",
+      "email_tokens",
+      "audit_logs",
     ];
     for (const table of tablesToClear) {
       db.exec(`DELETE FROM ${table}`);
     }
     db.exec("DELETE FROM users WHERE role != 'SUPER_ADMIN'");
-    db.exec('DELETE FROM carriers');
-    db.exec('COMMIT');
+    db.exec("DELETE FROM carriers");
+    db.exec("COMMIT");
   } catch (err) {
     try {
-      db.exec('ROLLBACK');
+      db.exec("ROLLBACK");
     } catch {
       // ignore
     }

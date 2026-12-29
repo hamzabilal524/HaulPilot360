@@ -1,7 +1,7 @@
 import express from 'express';
 import type { Request, Response } from 'express';
 import { db } from '../db.ts';
-import { rateLimitAuth } from '../auth.ts';
+import { rateLimitAuth, requireAuth } from '../auth.ts';
 
 export const mapsRouter = express.Router();
 
@@ -98,7 +98,7 @@ mapsRouter.get('/status', (_req: Request, res: Response) => {
   });
 });
 
-mapsRouter.get('/geocode', rateLimitAuth(60_000, 90), async (req: Request, res: Response) => {
+mapsRouter.get('/geocode', requireAuth, rateLimitAuth(60_000, 90), async (req: Request, res: Response) => {
   const { serverKey } = getServerMapsApiKey();
   if (!serverKey) {
     res.status(503).json({
@@ -276,7 +276,7 @@ function formatDurationSeconds(sec: number): string {
   return hrs > 0 ? `${hrs}h ${mins}m` : `${mins}m`;
 }
 
-mapsRouter.post('/directions', rateLimitAuth(60_000, 60), async (req: Request, res: Response) => {
+mapsRouter.post('/directions', requireAuth, rateLimitAuth(60_000, 60), async (req: Request, res: Response) => {
   const { serverKey } = getServerMapsApiKey();
   if (!serverKey) {
     res.status(503).json({

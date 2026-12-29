@@ -16,6 +16,11 @@ import {
 } from '../auth.ts';
 import type { AuthenticatedRequest } from '../auth.ts';
 import { sendTransactionalEmail } from '../email.ts';
+import { canViewInvitationTokens } from '../invitations.ts';
+import { isValidTeamMemberStatusPayload } from '../team-members.ts';
+import { consumePasswordResetToken } from '../password-reset.ts';
+import { createEmailTokenDigest } from '../email-tokens.ts';
+import { consumeEmailVerificationToken } from '../email-verification.ts';
 
 export const authRouter = express.Router();
 
@@ -58,6 +63,9 @@ function getEffectiveAdminSetupKey(): string | null {
 }
 
 function validateStrongPassword(password: string): string | null {
+  if (password.length > 128) {
+    return 'Password must not exceed 128 characters.';
+  }
   if (!password || password.length < 8) {
     return 'Password must be at least 8 characters.';
   }
@@ -71,6 +79,14 @@ export function mapCarrierRow(row: Record<string, any>) {
   return {
     id: row.id,
     name: row.name,
+    brandName: row.brand_name || row.name || 'HaulPilot 360',
+    logoUrl: row.logo_url || '',
+    primaryColor: row.primary_color || '#101C2C',
+    accentColor: row.accent_color || '#2563EB',
+    subdomain: row.subdomain || '',
+    customDomain: row.custom_domain || '',
+    whiteLabelEnabled: Boolean(row.white_label_enabled),
+    brandingMode: row.branding_mode === 'WHITE_LABEL' ? 'WHITE_LABEL' : 'SHARED',
     dotNumber: row.dot_number || '',
     mcNumber: row.mc_number || '',
     address: row.address || '',
@@ -81,10 +97,10 @@ export function mapCarrierRow(row: Record<string, any>) {
     email: row.email || '',
     fleetSize: row.fleet_size || '1 Power Unit',
     businessType: row.business_type || 'OWNER_OPERATOR_FLEET',
-    planId: row.plan_id || 'FREE_TRIAL',
-    subscriptionStatus: row.subscription_status || 'TRIALING',
+    planId: row.plan_id || 'PER_TRUCK',
+    subscriptionStatus: row.subscription_status || 'PENDING',
     billingCycle: row.billing_cycle || 'MONTHLY',
-    trialDaysRemaining: Number(row.trial_days_remaining ?? 14),
+    trialDaysRemaining: Number(row.trial_days_remaining ?? 0),
     ownerName: row.owner_name || '',
     createdAt: row.created_at,
     subscriptionId: row.subscription_id || undefined,
@@ -110,11 +126,12 @@ function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
 
 function issueEmailToken(userId: string, purpose: 'VERIFY_EMAIL' | 'RESET_PASSWORD'): string {
   const code = String(crypto.randomInt(100000, 999999));
+  const tokenDigest = createEmailTokenDigest(purpose, userId, code);
   const expiresAt = new Date(Date.now() + 1000 * 60 * 30).toISOString();
   db.prepare(`
-    INSERT OR REPLACE INTO email_tokens (token, user_id, purpose, expires_at, used_at)
-    VALUES (?, ?, ?, ?, NULL)
-  `).run(`${purpose}:${userId}:${code}`, userId, purpose, expiresAt);
+    INSERT OR REPLACE INTO email_tokens (token, user_id, purpose, expires_at, used_at, attempts)
+    VALUES (?, ?, ?, ?, NULL, 0)
+  `).run(tokenDigest, userId, purpose, expiresAt);
   return code;
 }
 
@@ -266,8 +283,6 @@ authRouter.post('/register', rateLimitAuth(60_000, 15), async (req: Request, res
     truckingOperationType,
     equipmentTypes,
     boxLengthsFeet,
-    planId,
-    billingCycle,
   } = req.body as Record<string, any>;
 
   const cleanEmail = String(email || '').trim().toLowerCase();
@@ -295,15 +310,10 @@ authRouter.post('/register', rateLimitAuth(60_000, 15), async (req: Request, res
     return;
   }
 
-  const selectedPlanId = String(planId || 'FREE_TRIAL');
-  const planRow = db.prepare('SELECT * FROM subscription_plans WHERE id = ?').get(selectedPlanId) as
-    | Record<string, any>
-    | undefined;
-  const effectivePlanId = planRow ? planRow.id : 'FREE_TRIAL';
-  const cycle = billingCycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY';
-  const isFreeOrTrial = effectivePlanId === 'FREE_TRIAL' || Number(planRow?.monthly_price ?? 0) === 0;
-  const trialDays = Number(planRow?.trial_period_days ?? 14);
-  const initialStatus = isFreeOrTrial ? 'TRIALING' : 'PENDING';
+  const effectivePlanId = 'PER_TRUCK';
+  const cycle = 'MONTHLY';
+  const trialDays = 0;
+  const initialStatus = 'PENDING';
 
   const carrierId = 'car-' + crypto.randomUUID();
   const userId = 'usr-' + crypto.randomUUID();
@@ -338,7 +348,7 @@ authRouter.post('/register', rateLimitAuth(60_000, 15), async (req: Request, res
       effectivePlanId,
       initialStatus,
       cycle,
-      isFreeOrTrial ? trialDays : 0,
+      0,
       cleanName,
       nowIso,
       periodEnd,
@@ -527,24 +537,25 @@ authRouter.post('/logout', (req: Request, res: Response) => {
   res.json({ ok: true });
 });
 
-authRouter.post('/verify-email', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+authRouter.post('/verify-email', requireAuth, rateLimitAuth(60_000, 5), (req: AuthenticatedRequest, res: Response) => {
   const { code } = req.body as { code?: string };
   const cleanCode = String(code || '').trim();
   const userId = req.authUser!.id;
-  const tokenKey = `VERIFY_EMAIL:${userId}:${cleanCode}`;
 
-  const row = db
-    .prepare('SELECT token, expires_at, used_at FROM email_tokens WHERE token = ? AND user_id = ?')
-    .get(tokenKey, userId) as { token: string; expires_at: string; used_at: string | null } | undefined;
-
-  if (!row || row.used_at || new Date(row.expires_at).getTime() < Date.now()) {
+  if (!/^\d{6}$/.test(cleanCode)) {
     res.status(400).json({ error: 'Verification code is invalid or expired.' });
     return;
   }
 
+  const tokenDigest = createEmailTokenDigest('VERIFY_EMAIL', userId, cleanCode);
   const nowIso = new Date().toISOString();
-  db.prepare('UPDATE email_tokens SET used_at = ? WHERE token = ?').run(nowIso, tokenKey);
-  db.prepare('UPDATE users SET email_verified = 1 WHERE id = ?').run(userId);
+  const verified = consumeEmailVerificationToken(db, tokenDigest, userId, nowIso);
+
+  if (!verified) {
+    res.status(400).json({ error: 'Verification code is invalid or expired.' });
+    return;
+  }
+
   recordAuditLog({
     carrierId: req.authUser?.carrierId,
     userId,
@@ -565,20 +576,19 @@ authRouter.post('/resend-verification', requireAuth, rateLimitAuth(60_000, 5), a
     text: `Your email verification code is: ${code}\nThis code expires in 30 minutes.`,
     html: `<p>Your HaulPilot 360 verification code is: <strong style="font-size:20px;letter-spacing:2px;">${code}</strong></p><p>This code expires in 30 minutes.</p>`,
   });
+
   const allowDevFallback = !delivery.sent && process.env.NODE_ENV !== 'production';
+
   res.json({
     ok: true,
     smtpConfigured: delivery.smtpConfigured,
     sent: delivery.sent,
-    deliveryError: delivery.error,
     devVerificationCode: allowDevFallback ? code : undefined,
     message: delivery.sent
       ? `Verification code sent to ${req.authUser!.email}.`
-      : delivery.smtpConfigured
-      ? `SMTP delivery unavailable (${delivery.error || 'connection error'}).${allowDevFallback ? ' Enter the fallback code shown below.' : ''}`
       : allowDevFallback
-      ? 'SMTP not configured on server; enter the code shown below to complete verification.'
-      : 'SMTP email service is not configured on the server; configure SMTP_URL to deliver verification codes.',
+      ? 'Email delivery unavailable; use the development fallback code below.'
+      : 'Unable to send verification email. Please try again later.',
   });
 });
 
@@ -588,11 +598,9 @@ authRouter.post('/request-reset', rateLimitAuth(60_000, 10), async (req: Request
     | { id: string; email: string }
     | undefined;
 
-  const smtpConfigured = Boolean(process.env.SMTP_URL?.trim());
   if (!user) {
     res.json({
       ok: true,
-      smtpConfigured,
       message: 'If an account matches that email, password reset instructions have been issued.',
     });
     return;
@@ -608,15 +616,8 @@ authRouter.post('/request-reset', rateLimitAuth(60_000, 10), async (req: Request
   const allowDevFallback = !delivery.sent && process.env.NODE_ENV !== 'production';
   res.json({
     ok: true,
-    smtpConfigured: delivery.smtpConfigured,
-    sent: delivery.sent,
-    deliveryError: delivery.error,
     devResetCode: allowDevFallback ? code : undefined,
-    message: delivery.sent
-      ? 'Password reset code sent to your email.'
-      : delivery.smtpConfigured
-      ? `SMTP delivery unavailable (${delivery.error || 'connection error'}).${allowDevFallback ? ' Use the fallback reset code below.' : ''}`
-      : 'SMTP not configured on server. Use the generated reset code below to set a new password.',
+    message: 'If an account matches that email, password reset instructions have been issued.',
   });
 });
 
@@ -642,22 +643,24 @@ authRouter.post('/reset-password', rateLimitAuth(60_000, 10), (req: Request, res
     return;
   }
 
-  const tokenKey = `RESET_PASSWORD:${user.id}:${cleanCode}`;
-  const row = db.prepare('SELECT expires_at, used_at FROM email_tokens WHERE token = ?').get(tokenKey) as
-    | { expires_at: string; used_at: string | null }
-    | undefined;
-
-  if (!row || row.used_at || new Date(row.expires_at).getTime() < Date.now()) {
+  if (!/^\d{6}$/.test(cleanCode)) {
     res.status(400).json({ error: 'Reset code is invalid or expired.' });
     return;
   }
 
+  const tokenDigest = createEmailTokenDigest('RESET_PASSWORD', user.id, cleanCode);
   const nowIso = new Date().toISOString();
-  db.prepare('UPDATE email_tokens SET used_at = ? WHERE token = ?').run(nowIso, tokenKey);
-  db.prepare('UPDATE users SET password_hash = ?, token_version = COALESCE(token_version, 1) + 1 WHERE id = ?').run(
+  const consumed = consumePasswordResetToken(
+    db,
+    tokenDigest,
+    user.id,
     hashPassword(String(newPassword)),
-    user.id
+    nowIso
   );
+  if (!consumed) {
+    res.status(400).json({ error: 'Reset code is invalid or expired.' });
+    return;
+  }
 
   recordAuditLog({
     carrierId: user.carrier_id,
@@ -753,9 +756,11 @@ authRouter.get('/team', requireAuth, (req: AuthenticatedRequest, res: Response) 
       lastLogin: r.last_login || undefined,
     }));
 
+  const canViewInviteTokens = canViewInvitationTokens(req.authUser!.role);
+
   const invitations = db
-    .prepare("SELECT * FROM invitations WHERE carrier_id = ? AND status = 'PENDING' ORDER BY created_at DESC")
-    .all(carrierId);
+    .prepare("SELECT id, email, role, CASE WHEN ? = 1 THEN token ELSE NULL END AS token FROM invitations WHERE carrier_id = ? AND status = 'PENDING' ORDER BY created_at DESC")
+    .all(canViewInviteTokens ? 1 : 0, carrierId);
 
   res.json({ members, invitations });
 });
@@ -908,7 +913,11 @@ authRouter.patch(
   (req: AuthenticatedRequest, res: Response) => {
     const carrierId = getEffectiveCarrierId(req);
     const { memberId } = req.params;
-    const { isActive } = req.body as { isActive?: boolean };
+    if (!isValidTeamMemberStatusPayload(req.body)) {
+      res.status(400).json({ error: 'isActive must be a boolean.' });
+      return;
+    }
+    const { isActive } = req.body;
     if (!carrierId) {
       res.status(400).json({ error: 'Carrier workspace required.' });
       return;

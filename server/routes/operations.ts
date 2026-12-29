@@ -6,8 +6,11 @@ import type { Response } from 'express';
 import { db, nextSequenceId, UPLOADS_DIR } from '../db.ts';
 import { getEffectiveCarrierId, recordAuditLog, requireAuth, requireRoles } from '../auth.ts';
 import type { AuthenticatedRequest } from '../auth.ts';
-import { getBillingConfigStatus } from '../billing.ts';
+import { getBillingConfigStatus, syncPerTruckSubscriptionQuantity } from '../billing.ts';
 import { mapCarrierRow } from './auth.ts';
+import { validateDocumentUpload, resolveDocumentStoragePath } from '../document-security.ts';
+import { createNeonObjectStorage, getNeonStorageConfig } from '../object-storage.ts';
+import { processPendingDocumentStorageCleanup } from '../document-cleanup.ts';
 
 export const operationsRouter = express.Router();
 
@@ -676,7 +679,7 @@ export function buildCarrierWorkspaceState(carrierId: string, authEmail?: string
     status: 'PENDING' as const,
   }));
 
-  const plans = db.prepare('SELECT * FROM subscription_plans').all().map((p: any) => ({
+  const plans = db.prepare('SELECT * FROM subscription_plans WHERE is_active = 1').all().map((p: any) => ({
     id: p.id,
     name: p.name,
     monthlyPrice: Number(p.monthly_price),
@@ -860,7 +863,7 @@ operationsRouter.put('/drivers/:id', requireRoles('OWNER', 'DISPATCHER', 'STAFF'
 });
 
 // TRUCKS (with EquipmentType including BOX_TRUCK + configurable boxLengthFeet & plan limits)
-operationsRouter.post('/trucks', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+operationsRouter.post('/trucks', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'), async (req: AuthenticatedRequest, res: Response) => {
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
 
@@ -934,13 +937,54 @@ operationsRouter.post('/trucks', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'S
     details: `${body.make || ''} ${body.model || ''} (${body.equipmentType || '53_DRY_VAN'})`,
   });
 
-  res.status(201).json({ id, unitNumber });
+  let billingSyncPending = false;
+  try {
+    await syncPerTruckSubscriptionQuantity(carrierId);
+  } catch (error) {
+    billingSyncPending = true;
+    console.error('HaulPilot Stripe truck quantity sync failed:', error);
+  }
+
+  res.status(201).json({
+    id,
+    unitNumber,
+    ...(billingSyncPending ? { billingSyncPending: true, message: 'Truck saved, but subscription quantity sync failed. Contact support before the next renewal.' } : {}),
+  });
 });
 
-operationsRouter.put('/trucks/:id', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+operationsRouter.put('/trucks/:id', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'), async (req: AuthenticatedRequest, res: Response) => {
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
   const body = req.body as Record<string, any>;
+
+  const currentTruck = db.prepare(
+    'SELECT id, status FROM trucks WHERE id = ? AND carrier_id = ?'
+  ).get(req.params.id, carrierId) as { id: string; status: string } | undefined;
+
+  if (!currentTruck) return void res.status(404).json({ error: 'Truck not found.' });
+
+  const requestedStatus = String(body.status || currentTruck.status || 'ACTIVE').toUpperCase();
+  const isDeactivating = String(currentTruck.status).toUpperCase() === 'ACTIVE' && requestedStatus !== 'ACTIVE';
+
+  if (isDeactivating) {
+    const carrier = db.prepare(
+      'SELECT subscription_status FROM carriers WHERE id = ?'
+    ).get(carrierId) as { subscription_status: string } | undefined;
+
+    const activeTruckCount = Number((db.prepare(
+      "SELECT COUNT(*) AS count FROM trucks WHERE carrier_id = ? AND UPPER(status) = 'ACTIVE'"
+    ).get(carrierId) as { count: number }).count || 0);
+
+    if (
+      ['ACTIVE', 'PAST_DUE', 'GRACE_PERIOD'].includes(String(carrier?.subscription_status || '').toUpperCase()) &&
+      activeTruckCount <= 1
+    ) {
+      return void res.status(409).json({
+        error: 'Your subscription has one active truck remaining. Cancel your subscription before deactivating this truck.'
+      });
+    }
+  }
+
   const existing = db
     .prepare('SELECT specs_json, registration_expiry, insurance_policy_ref FROM trucks WHERE id = ? AND carrier_id = ?')
     .get(req.params.id, carrierId) as
@@ -974,12 +1018,53 @@ operationsRouter.put('/trucks/:id', requireRoles('OWNER', 'DISPATCHER', 'STAFF',
       carrierId
     );
   if (result.changes === 0) return void res.status(404).json({ error: 'Truck not found.' });
-  res.json({ ok: true });
+
+  let billingSyncPending = false;
+  if (String(currentTruck.status).toUpperCase() !== requestedStatus &&
+      (String(currentTruck.status).toUpperCase() === 'ACTIVE' || requestedStatus === 'ACTIVE')) {
+    try {
+      await syncPerTruckSubscriptionQuantity(carrierId);
+    } catch (error) {
+      billingSyncPending = true;
+      console.error('HaulPilot Stripe truck quantity sync failed:', error);
+    }
+  }
+
+  res.json({
+    ok: true,
+    ...(billingSyncPending ? { billingSyncPending: true, message: 'Truck saved, but subscription quantity sync failed. Contact support before the next renewal.' } : {}),
+  });
 });
 
-operationsRouter.delete('/trucks/:id', requireRoles('OWNER', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+operationsRouter.delete('/trucks/:id', requireRoles('OWNER', 'SUPER_ADMIN'), async (req: AuthenticatedRequest, res: Response) => {
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
+
+  const truck = db.prepare(
+    'SELECT id, status FROM trucks WHERE id = ? AND carrier_id = ?'
+  ).get(req.params.id, carrierId) as { id: string; status: string } | undefined;
+
+  if (!truck) return void res.status(404).json({ error: 'Truck not found.' });
+
+  if (String(truck.status).toUpperCase() === 'ACTIVE') {
+    const carrier = db.prepare(
+      'SELECT subscription_status FROM carriers WHERE id = ?'
+    ).get(carrierId) as { subscription_status: string } | undefined;
+
+    const activeTruckCount = Number((db.prepare(
+      "SELECT COUNT(*) AS count FROM trucks WHERE carrier_id = ? AND UPPER(status) = 'ACTIVE'"
+    ).get(carrierId) as { count: number }).count || 0);
+
+    if (
+      ['ACTIVE', 'PAST_DUE', 'GRACE_PERIOD'].includes(String(carrier?.subscription_status || '').toUpperCase()) &&
+      activeTruckCount <= 1
+    ) {
+      return void res.status(409).json({
+        error: 'Your subscription has one active truck remaining. Cancel your subscription before deleting this truck.'
+      });
+    }
+  }
+
   const result = db.prepare('DELETE FROM trucks WHERE id = ? AND carrier_id = ?').run(req.params.id, carrierId);
   if (result.changes === 0) return void res.status(404).json({ error: 'Truck not found.' });
   recordAuditLog({
@@ -990,7 +1075,20 @@ operationsRouter.delete('/trucks/:id', requireRoles('OWNER', 'SUPER_ADMIN'), (re
     resourceType: 'TRUCK',
     resourceId: req.params.id,
   });
-  res.json({ ok: true });
+  let billingSyncPending = false;
+  if (String(truck.status).toUpperCase() === 'ACTIVE') {
+    try {
+      await syncPerTruckSubscriptionQuantity(carrierId);
+    } catch (error) {
+      billingSyncPending = true;
+      console.error('HaulPilot Stripe truck quantity sync failed:', error);
+    }
+  }
+
+  res.json({
+    ok: true,
+    ...(billingSyncPending ? { billingSyncPending: true, message: 'Truck deleted, but subscription quantity sync failed. Contact support before the next renewal.' } : {}),
+  });
 });
 
 // REAL GPS PING (updates truck coordinates only from real browser/device geolocation)
@@ -1006,7 +1104,9 @@ function resolveGpsTargetTruck(
         .get(carrierId, authUser.email) as { id: string; assigned_truck_id: string | null } | undefined)
     : undefined;
 
-  if (requestedTruckId) {
+  if (isDriverRole && !driverRow) {
+    return { errorStatus: 403, errorMessage: 'Driver profile not found. GPS update denied.' };
+  } if (requestedTruckId) {
     const requestedTruck = db
       .prepare('SELECT id, unit_number, assigned_driver_id FROM trucks WHERE id = ? AND carrier_id = ?')
       .get(requestedTruckId, carrierId) as
@@ -1300,9 +1400,50 @@ operationsRouter.post('/loads', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SU
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
   const body = req.body as Record<string, any>;
-  if (!body.brokerOrShipper?.trim()) {
-    res.status(400).json({ error: 'Broker or Shipper name is required.' });
-    return;
+
+  // LOAD_CREATE_SECURITY_VALIDATION
+  if (typeof body.brokerOrShipper !== 'string' || !body.brokerOrShipper.trim()) {
+    return void res.status(400).json({ error: 'Broker or Shipper name is required.' });
+  }
+
+  const validInitialStatuses = new Set(['AVAILABLE', 'DRAFT', 'ASSIGNED', 'DISPATCHED']);
+  const initialStatus = body.assignedDriverId
+    ? 'DISPATCHED'
+    : (body.status === undefined ? 'AVAILABLE' : body.status);
+
+  if (typeof initialStatus !== 'string' || !validInitialStatuses.has(initialStatus)) {
+    return void res.status(400).json({ error: 'Invalid initial load status.' });
+  }
+
+  const assignedDriverId = body.assignedDriverId || null;
+  const assignedTruckId = body.assignedTruckId || null;
+  const assignedTrailerId = body.assignedTrailerId || null;
+
+  if (assignedDriverId) {
+    const driverExists = db
+      .prepare('SELECT id FROM drivers WHERE id = ? AND carrier_id = ?')
+      .get(assignedDriverId, carrierId);
+    if (!driverExists) {
+      return void res.status(400).json({ error: 'Driver does not belong to this carrier.' });
+    }
+  }
+
+  if (assignedTruckId) {
+    const truckExists = db
+      .prepare('SELECT id FROM trucks WHERE id = ? AND carrier_id = ?')
+      .get(assignedTruckId, carrierId);
+    if (!truckExists) {
+      return void res.status(400).json({ error: 'Truck does not belong to this carrier.' });
+    }
+  }
+
+  if (assignedTrailerId) {
+    const trailerExists = db
+      .prepare('SELECT id FROM trailers WHERE id = ? AND carrier_id = ?')
+      .get(assignedTrailerId, carrierId);
+    if (!trailerExists) {
+      return void res.status(400).json({ error: 'Trailer does not belong to this carrier.' });
+    }
   }
 
   // Conflict check if truck or driver assigned on create
@@ -1345,10 +1486,10 @@ operationsRouter.post('/loads', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SU
     Number(body.weightLbs || 0),
     body.equipmentType || '53_DRY_VAN',
     body.boxLengthFeet ? Number(body.boxLengthFeet) : null,
-    body.assignedDriverId ? 'DISPATCHED' : body.status || 'AVAILABLE',
-    body.assignedDriverId || null,
-    body.assignedTruckId || null,
-    body.assignedTrailerId || null,
+    initialStatus,
+    assignedDriverId,
+    assignedTruckId,
+    assignedTrailerId,
     JSON.stringify(body.stops || []),
     JSON.stringify(body.referenceNumbers || {}),
     String(body.specialInstructions || ''),
@@ -1376,17 +1517,74 @@ operationsRouter.post('/loads', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SU
 });
 
 operationsRouter.patch('/loads/:id/status', (req: AuthenticatedRequest, res: Response) => {
+  const user = req.authUser;
+  if (!user) return void res.status(401).json({ error: 'Authentication required.' });
+
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
-  const { status } = req.body as { status?: string };
-  if (!status) return void res.status(400).json({ error: 'Status is required.' });
-  const result = db
-    .prepare('UPDATE loads SET status = ? WHERE id = ? AND carrier_id = ?')
-    .run(status, req.params.id, carrierId);
-  if (result.changes === 0) return void res.status(404).json({ error: 'Load not found.' });
+
+  const requestedStatus = (req.body as { status?: unknown } | undefined)?.status;
+  const validStatuses = new Set([
+    'DRAFT', 'AVAILABLE', 'ASSIGNED', 'DISPATCHED', 'AT_PICKUP',
+    'LOADED', 'IN_TRANSIT', 'AT_DELIVERY', 'DELIVERED',
+    'DOCS_PENDING', 'COMPLETED', 'CANCELLED',
+  ]);
+
+  if (typeof requestedStatus !== 'string' || !validStatuses.has(requestedStatus)) {
+    return void res.status(400).json({ error: 'Invalid load status.' });
+  }
+
+  const load = db
+    .prepare('SELECT id, status, assigned_driver_id FROM loads WHERE id = ? AND carrier_id = ?')
+    .get(req.params.id, carrierId) as
+    | { id: string; status: string; assigned_driver_id: string | null }
+    | undefined;
+
+  if (!load) return void res.status(404).json({ error: 'Load not found.' });
+
+  let result;
+
+  if (user.role === 'DRIVER') {
+    const driver = db
+      .prepare('SELECT id FROM drivers WHERE carrier_id = ? AND LOWER(email) = LOWER(?) LIMIT 1')
+      .get(carrierId, user.email) as { id: string } | undefined;
+
+    if (!driver || load.assigned_driver_id !== driver.id) {
+      return void res.status(403).json({ error: 'You can only update your own assigned load.' });
+    }
+
+    const nextStatus: Record<string, string> = {
+      DRAFT: 'DISPATCHED',
+      AVAILABLE: 'DISPATCHED',
+      ASSIGNED: 'DISPATCHED',
+      DISPATCHED: 'AT_PICKUP',
+      AT_PICKUP: 'LOADED',
+      LOADED: 'IN_TRANSIT',
+      IN_TRANSIT: 'AT_DELIVERY',
+      AT_DELIVERY: 'DELIVERED',
+      DELIVERED: 'DOCS_PENDING',
+      DOCS_PENDING: 'COMPLETED',
+    };
+
+    if (nextStatus[load.status] !== requestedStatus) {
+      return void res.status(403).json({ error: 'You can only move your load to its next milestone.' });
+    }
+
+    result = db
+      .prepare('UPDATE loads SET status = ? WHERE id = ? AND carrier_id = ? AND assigned_driver_id = ? AND status = ?')
+      .run(requestedStatus, req.params.id, carrierId, driver.id, load.status);
+  } else {
+    result = db
+      .prepare('UPDATE loads SET status = ? WHERE id = ? AND carrier_id = ? AND status = ?')
+      .run(requestedStatus, req.params.id, carrierId, load.status);
+  }
+
+  if (result.changes === 0) {
+    return void res.status(409).json({ error: 'Load status changed. Refresh and try again.' });
+  }
+
   res.json({ ok: true });
 });
-
 operationsRouter.post('/loads/:id/assign', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
@@ -1400,7 +1598,28 @@ operationsRouter.post('/loads/:id/assign', requireRoles('OWNER', 'DISPATCHER', '
     return;
   }
 
-  const activeStatuses = "('DISPATCHED','AT_PICKUP','LOADED','IN_TRANSIT','AT_DELIVERY')";
+ const driverExists = db
+    .prepare('SELECT id FROM drivers WHERE id = ? AND carrier_id = ?')
+    .get(driverId, carrierId);
+  if (!driverExists) {
+    return void res.status(400).json({ error: 'Driver does not belong to this carrier.' });
+  }
+
+  const truckExists = db
+    .prepare('SELECT id FROM trucks WHERE id = ? AND carrier_id = ?')
+    .get(truckId, carrierId);
+  if (!truckExists) {
+    return void res.status(400).json({ error: 'Truck does not belong to this carrier.' });
+  }
+
+  if (trailerId) {
+    const trailerExists = db
+      .prepare('SELECT id FROM trailers WHERE id = ? AND carrier_id = ?')
+      .get(trailerId, carrierId);
+    if (!trailerExists) {
+      return void res.status(400).json({ error: 'Trailer does not belong to this carrier.' });
+    }
+  }  const activeStatuses = "('DISPATCHED','AT_PICKUP','LOADED','IN_TRANSIT','AT_DELIVERY')";
   const driverBusy = db
     .prepare(`SELECT load_number FROM loads WHERE carrier_id = ? AND assigned_driver_id = ? AND id != ? AND status IN ${activeStatuses}`)
     .get(carrierId, driverId, req.params.id) as { load_number: string } | undefined;
@@ -1445,6 +1664,32 @@ operationsRouter.put('/loads/:id', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 
   const nextTruckId = b.assignedTruckId !== undefined ? b.assignedTruckId || null : existing.assigned_truck_id;
   const nextTrailerId = b.assignedTrailerId !== undefined ? b.assignedTrailerId || null : existing.assigned_trailer_id;
 
+  if (nextDriverId) {
+    const driverExists = db
+      .prepare('SELECT id FROM drivers WHERE id = ? AND carrier_id = ?')
+      .get(nextDriverId, carrierId);
+    if (!driverExists) {
+      return void res.status(400).json({ error: 'Driver does not belong to this carrier.' });
+    }
+  }
+
+  if (nextTruckId) {
+    const truckExists = db
+      .prepare('SELECT id FROM trucks WHERE id = ? AND carrier_id = ?')
+      .get(nextTruckId, carrierId);
+    if (!truckExists) {
+      return void res.status(400).json({ error: 'Truck does not belong to this carrier.' });
+    }
+  }
+
+  if (nextTrailerId) {
+    const trailerExists = db
+      .prepare('SELECT id FROM trailers WHERE id = ? AND carrier_id = ?')
+      .get(nextTrailerId, carrierId);
+    if (!trailerExists) {
+      return void res.status(400).json({ error: 'Trailer does not belong to this carrier.' });
+    }
+  }
   const activeStatuses = ['DISPATCHED', 'AT_PICKUP', 'LOADED', 'IN_TRANSIT', 'AT_DELIVERY'];
   if (activeStatuses.includes(nextStatus)) {
     const placeholders = activeStatuses.map((s) => `'${s}'`).join(',');
@@ -1530,32 +1775,76 @@ operationsRouter.delete('/loads/:id', requireRoles('OWNER', 'DISPATCHER', 'SUPER
 
 // HOS LOGS & DUTY STATUS
 operationsRouter.post('/hos/duty', (req: AuthenticatedRequest, res: Response) => {
+  const user = req.authUser;
+  if (!user) return void res.status(401).json({ error: 'Authentication required.' });
+
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
-  const { driverId, status, locationCity, locationState, notes } = req.body as Record<string, any>;
-  if (!driverId || !status) return void res.status(400).json({ error: 'driverId and status are required.' });
 
-  const nowIso = new Date().toISOString();
-  const driver = db.prepare('SELECT assigned_truck_id FROM drivers WHERE id = ? AND carrier_id = ?').get(driverId, carrierId) as
-    | { assigned_truck_id: string | null }
+  const { driverId: requestedDriverId, status, locationCity, locationState, notes } =
+    req.body as Record<string, any>;
+
+  if (!requestedDriverId || !status) {
+    return void res.status(400).json({ error: 'driverId and status are required.' });
+  }
+
+  const validDutyStatuses = new Set([
+    'OFF_DUTY',
+    'SLEEPER_BERTH',
+    'DRIVING',
+    'ON_DUTY_NOT_DRIVING',
+  ]);
+
+  if (typeof status !== 'string' || !validDutyStatuses.has(status)) {
+    return void res.status(400).json({ error: 'Invalid duty status.' });
+  }
+  if (!['DRIVER', 'OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'].includes(user.role)) {
+    return void res.status(403).json({ error: 'Insufficient permissions.' });
+  }
+
+  let driverId = String(requestedDriverId);
+
+  if (user.role === 'DRIVER') {
+    const ownDriver = db.prepare(
+      'SELECT id, assigned_truck_id FROM drivers WHERE carrier_id = ? AND LOWER(email) = LOWER(?) LIMIT 1'
+    ).get(carrierId, user.email) as
+      | { id: string; assigned_truck_id: string | null }
+      | undefined;
+
+    if (!ownDriver || ownDriver.id !== driverId) {
+      return void res.status(403).json({ error: 'You can only update your own duty status.' });
+    }
+  }
+
+  const driver = db.prepare(
+    'SELECT id, assigned_truck_id FROM drivers WHERE id = ? AND carrier_id = ?'
+  ).get(driverId, carrierId) as
+    | { id: string; assigned_truck_id: string | null }
     | undefined;
+
   if (!driver) return void res.status(404).json({ error: 'Driver not found.' });
 
   const truck = driver.assigned_truck_id
-    ? (db.prepare('SELECT odometer, engine_hours FROM trucks WHERE id = ?').get(driver.assigned_truck_id) as
+    ? (db.prepare(
+        'SELECT odometer, engine_hours FROM trucks WHERE id = ? AND carrier_id = ?'
+      ).get(driver.assigned_truck_id, carrierId) as
         | { odometer: number; engine_hours: number }
         | undefined)
     : undefined;
 
-  db.prepare('UPDATE hos_logs SET end_time = ? WHERE carrier_id = ? AND driver_id = ? AND end_time IS NULL').run(
-    nowIso,
-    carrierId,
-    driverId
-  );
+  const nowIso = new Date().toISOString();
+
+  db.prepare(
+    'UPDATE hos_logs SET end_time = ? WHERE carrier_id = ? AND driver_id = ? AND end_time IS NULL'
+  ).run(nowIso, carrierId, driverId);
+
   const id = 'hos-' + crypto.randomUUID();
+
   db.prepare(`
-    INSERT INTO hos_logs (id, carrier_id, driver_id, status, start_time, location_city, location_state, odometer, engine_hours, notes, is_certified)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+    INSERT INTO hos_logs (
+      id, carrier_id, driver_id, status, start_time, location_city,
+      location_state, odometer, engine_hours, notes, is_certified
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
   `).run(
     id,
     carrierId,
@@ -1569,29 +1858,115 @@ operationsRouter.post('/hos/duty', (req: AuthenticatedRequest, res: Response) =>
     String(notes || '')
   );
 
-  db.prepare('UPDATE drivers SET current_duty_status = ?, status_since = ? WHERE id = ? AND carrier_id = ?').run(
-    status,
-    nowIso,
-    driverId,
-    carrierId
-  );
+  db.prepare(
+    'UPDATE drivers SET current_duty_status = ?, status_since = ? WHERE id = ? AND carrier_id = ?'
+  ).run(status, nowIso, driverId, carrierId);
 
   res.status(201).json({ id });
 });
 
-operationsRouter.patch('/hos/:id/certify', (req: AuthenticatedRequest, res: Response) => {
+ operationsRouter.patch('/hos/:id/certify', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
-  db.prepare('UPDATE hos_logs SET is_certified = 1 WHERE id = ? AND carrier_id = ?').run(req.params.id, carrierId);
+
+  const result = db.prepare(
+    'UPDATE hos_logs SET is_certified = 1 WHERE id = ? AND carrier_id = ?'
+  ).run(req.params.id, carrierId);
+
+  if (result.changes === 0) {
+    return void res.status(404).json({ error: 'HOS log not found.' });
+  }
+
   res.json({ ok: true });
 });
-
 // DVIR
 operationsRouter.post('/dvir', (req: AuthenticatedRequest, res: Response) => {
+  const user = req.authUser;
+  if (!user) return void res.status(401).json({ error: 'Authentication required.' });
+
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
+
+  if (!['DRIVER', 'OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'].includes(user.role)) {
+    return void res.status(403).json({ error: 'Insufficient permissions.' });
+  }
+
   const b = req.body as Record<string, any>;
+  const driverId = String(b.driverId || '');
+  const truckId = String(b.truckId || '');
+  const type = b.type || 'PRE_TRIP';
+  const defects = b.defects === undefined ? [] : b.defects;
+  const odometer = Number(b.odometer ?? 0);
+
+  if (!driverId || !truckId) {
+    return void res.status(400).json({ error: 'driverId and truckId are required.' });
+  }
+
+  if (!['PRE_TRIP', 'POST_TRIP'].includes(type)) {
+    return void res.status(400).json({ error: 'Invalid inspection type.' });
+  }
+
+  if (!Array.isArray(defects)) {
+    return void res.status(400).json({ error: 'Defects must be an array.' });
+  }
+
+  if (!Number.isFinite(odometer) || odometer < 0) {
+    return void res.status(400).json({ error: 'Invalid odometer reading.' });
+  }
+
+  const driver = db.prepare(
+    'SELECT id, name, email, assigned_truck_id FROM drivers WHERE id = ? AND carrier_id = ?'
+  ).get(driverId, carrierId) as
+    | { id: string; name: string; email: string; assigned_truck_id: string | null }
+    | undefined;
+
+  if (!driver) return void res.status(404).json({ error: 'Driver not found.' });
+
+  const truck = db.prepare(
+    'SELECT id, assigned_driver_id FROM trucks WHERE id = ? AND carrier_id = ?'
+  ).get(truckId, carrierId) as
+    | { id: string; assigned_driver_id: string | null }
+    | undefined;
+
+  if (!truck) return void res.status(404).json({ error: 'Truck not found.' });
+
+  if (user.role === 'DRIVER') {
+    const ownDriver = db.prepare(
+      'SELECT id, assigned_truck_id FROM drivers WHERE carrier_id = ? AND LOWER(email) = LOWER(?) LIMIT 1'
+    ).get(carrierId, user.email) as
+      | { id: string; assigned_truck_id: string | null }
+      | undefined;
+
+    if (!ownDriver || ownDriver.id !== driverId) {
+      return void res.status(403).json({ error: 'You can only submit your own inspection.' });
+    }
+
+    if (
+      ownDriver.assigned_truck_id !== truckId &&
+      truck.assigned_driver_id !== ownDriver.id
+    ) {
+      return void res.status(403).json({ error: 'This truck is not assigned to you.' });
+    }
+  }
+
+  const trailerId = b.trailerId ? String(b.trailerId) : null;
+
+  if (trailerId) {
+    const trailer = db.prepare(
+      'SELECT id, assigned_truck_id FROM trailers WHERE id = ? AND carrier_id = ?'
+    ).get(trailerId, carrierId) as
+      | { id: string; assigned_truck_id: string | null }
+      | undefined;
+
+    if (!trailer) return void res.status(404).json({ error: 'Trailer not found.' });
+
+    if (trailer.assigned_truck_id && trailer.assigned_truck_id !== truckId) {
+      return void res.status(400).json({ error: 'Trailer is not assigned to this truck.' });
+    }
+  }
+
   const id = 'dvir-' + crypto.randomUUID();
+
   db.prepare(`
     INSERT INTO dvir_inspections (
       id, carrier_id, type, date, driver_id, truck_id, trailer_id, odometer,
@@ -1600,38 +1975,93 @@ operationsRouter.post('/dvir', (req: AuthenticatedRequest, res: Response) => {
   `).run(
     id,
     carrierId,
-    b.type || 'PRE_TRIP',
+    type,
     b.date || new Date().toISOString(),
-    b.driverId || '',
-    b.truckId || '',
-    b.trailerId || null,
-    Number(b.odometer || 0),
+    driverId,
+    truckId,
+    trailerId,
+    odometer,
     String(b.locationCity || ''),
     String(b.locationState || ''),
-    JSON.stringify(b.defects || []),
+    JSON.stringify(defects),
     b.conditionSatisfactory ? 1 : 0,
-    String(b.driverSignature || req.authUser?.name || '')
+    String(b.driverSignature || user.name || driver.name)
+  );
+
+  res.status(201).json({ id });
+});
+
+operationsRouter.post(
+  '/dvir/:inspectionId/defects/:defectId/resolve',
+  requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'),
+  (req: AuthenticatedRequest, res: Response) => {
+    const carrierId = getEffectiveCarrierId(req);
+    if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
+
+    const row = db.prepare(
+      'SELECT defects_json FROM dvir_inspections WHERE id = ? AND carrier_id = ?'
+    ).get(req.params.inspectionId, carrierId) as
+      | { defects_json: string }
+      | undefined;
+
+    if (!row) return void res.status(404).json({ error: 'Inspection not found.' });
+
+    const defects = safeJsonParse<any[]>(row.defects_json, []).map((d) =>
+      d.id === req.params.defectId
+        ? {
+            ...d,
+            resolved: true,
+            resolvedDate: new Date().toISOString(),
+            resolvedBy: req.body.resolvedBy || req.authUser?.name
+          }
+        : d
+    );
+
+    const allResolved = defects.every((d) => d.resolved);
+
+    db.prepare(
+      'UPDATE dvir_inspections SET defects_json = ?, condition_satisfactory = ? WHERE id = ? AND carrier_id = ?'
+    ).run(
+      JSON.stringify(defects),
+      allResolved ? 1 : 0,
+      req.params.inspectionId,
+      carrierId
+    );
+
+    res.json({ ok: true });
+  }
+);
+// RENEWALS
+operationsRouter.post('/renewals', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+  const carrierId = getEffectiveCarrierId(req);
+  if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
+  const b = req.body as Record<string, any>;
+  const id = 'rnw-' + crypto.randomUUID();
+  db.prepare(`
+    INSERT INTO renewals (id, carrier_id, category, title, entity_name, entity_type, expiration_date, days_remaining, status, responsible_person, document_ref)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).run(
+    id,
+    carrierId,
+    b.category || 'PERMIT',
+    b.title || '',
+    b.entityName || '',
+    b.entityType || 'TRUCK',
+    b.expirationDate || new Date().toISOString().split('T')[0],
+    daysBetweenToday(b.expirationDate || ''),
+    'CURRENT',
+    b.responsiblePerson || '',
+    b.documentRef || null
   );
   res.status(201).json({ id });
 });
 
-operationsRouter.post('/dvir/:inspectionId/defects/:defectId/resolve', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
+operationsRouter.patch('/renewals/:id/status', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
-  const row = db
-    .prepare('SELECT defects_json FROM dvir_inspections WHERE id = ? AND carrier_id = ?')
-    .get(req.params.inspectionId, carrierId) as { defects_json: string } | undefined;
-  if (!row) return void res.status(404).json({ error: 'Inspection not found.' });
-  const defects = safeJsonParse<any[]>(row.defects_json, []).map((d) =>
-    d.id === req.params.defectId
-      ? { ...d, resolved: true, resolvedDate: new Date().toISOString(), resolvedBy: req.body.resolvedBy || req.authUser?.name }
-      : d
-  );
-  const allResolved = defects.every((d) => d.resolved);
-  db.prepare('UPDATE dvir_inspections SET defects_json = ?, condition_satisfactory = ? WHERE id = ? AND carrier_id = ?').run(
-    JSON.stringify(defects),
-    allResolved ? 1 : 0,
-    req.params.inspectionId,
+  db.prepare('UPDATE renewals SET status = ? WHERE id = ? AND carrier_id = ?').run(
+    req.body.status || 'CURRENT',
+    req.params.id,
     carrierId
   );
   res.json({ ok: true });
@@ -1643,9 +2073,23 @@ operationsRouter.post('/fuel', (req: AuthenticatedRequest, res: Response) => {
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
   const b = req.body as Record<string, any>;
   const id = 'fuel-' + crypto.randomUUID();
-  const gallons = Number(b.gallons || 0);
-  const ppg = Number(b.pricePerGallon || 0);
+  const gallons = Number(b.gallons);
+  const ppg = Number(b.pricePerGallon);
   const totalCost = Number(b.totalCost ?? gallons * ppg);
+  const odometer = Number(b.odometer ?? 0);
+
+  if (!Number.isFinite(gallons) || gallons <= 0 ||
+      !Number.isFinite(ppg) || ppg <= 0 ||
+      !Number.isFinite(totalCost) || totalCost <= 0 ||
+      !Number.isFinite(odometer) || odometer < 0) {
+    return void res.status(400).json({ error: 'Fuel gallons, price, total cost, and odometer must be valid positive amounts.' });
+  }
+  if (b.driverId && !db.prepare('SELECT id FROM drivers WHERE id = ? AND carrier_id = ?').get(b.driverId, carrierId)) {
+    return void res.status(400).json({ error: 'Driver does not belong to this carrier.' });
+  }
+  if (b.truckId && !db.prepare('SELECT id FROM trucks WHERE id = ? AND carrier_id = ?').get(b.truckId, carrierId)) {
+    return void res.status(400).json({ error: 'Truck does not belong to this carrier.' });
+  }
   db.prepare(`
     INSERT INTO fuel_records (id, carrier_id, driver_id, truck_id, date, station_name, city, state, gallons, price_per_gallon, total_cost, odometer, fuel_type, payment_method, receipt_number)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1661,7 +2105,7 @@ operationsRouter.post('/fuel', (req: AuthenticatedRequest, res: Response) => {
     gallons,
     ppg,
     totalCost,
-    Number(b.odometer || 0),
+    odometer,
     b.fuelType || 'DIESEL',
     String(b.paymentMethod || 'Fleet Card'),
     String(b.receiptNumber || '')
@@ -1682,6 +2126,16 @@ operationsRouter.post('/expenses', (req: AuthenticatedRequest, res: Response) =>
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
   const b = req.body as Record<string, any>;
   const id = 'exp-' + crypto.randomUUID();
+  const amount = Number(b.amount);
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return void res.status(400).json({ error: 'Expense amount must be greater than $0.00.' });
+  }
+  if (b.driverId && !db.prepare('SELECT id FROM drivers WHERE id = ? AND carrier_id = ?').get(b.driverId, carrierId)) {
+    return void res.status(400).json({ error: 'Driver does not belong to this carrier.' });
+  }
+  if (b.truckId && !db.prepare('SELECT id FROM trucks WHERE id = ? AND carrier_id = ?').get(b.truckId, carrierId)) {
+    return void res.status(400).json({ error: 'Truck does not belong to this carrier.' });
+  }
   const expenseNumber = nextSequenceId(carrierId, 'HP-EXP');
   db.prepare(`
     INSERT INTO expenses (id, carrier_id, expense_number, driver_id, truck_id, date, category, description, amount, state, status, receipt_note)
@@ -1695,7 +2149,7 @@ operationsRouter.post('/expenses', (req: AuthenticatedRequest, res: Response) =>
     b.date || new Date().toISOString(),
     b.category || 'MISC',
     String(b.description || ''),
-    Number(b.amount || 0),
+    amount,
     String(b.state || '').toUpperCase(),
     b.status || 'PENDING_APPROVAL',
     b.receiptNote || null
@@ -1706,7 +2160,17 @@ operationsRouter.post('/expenses', (req: AuthenticatedRequest, res: Response) =>
 operationsRouter.patch('/expenses/:id/approve', requireRoles('OWNER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
-  db.prepare("UPDATE expenses SET status = 'APPROVED' WHERE id = ? AND carrier_id = ?").run(req.params.id, carrierId);
+  const expense = db.prepare(
+    'SELECT status FROM expenses WHERE id = ? AND carrier_id = ?'
+  ).get(req.params.id, carrierId) as { status: string } | undefined;
+  if (!expense) return void res.status(404).json({ error: 'Expense not found.' });
+  if (expense.status !== 'PENDING_APPROVAL') {
+    return void res.status(409).json({ error: 'Only pending expenses can be approved.' });
+  }
+  const result = db.prepare(
+    "UPDATE expenses SET status = 'APPROVED' WHERE id = ? AND carrier_id = ? AND status = 'PENDING_APPROVAL'"
+  ).run(req.params.id, carrierId);
+  if (result.changes === 0) return void res.status(409).json({ error: 'Expense status changed. Refresh and try again.' });
   res.json({ ok: true });
 });
 
@@ -1716,6 +2180,22 @@ operationsRouter.post('/maintenance', requireRoles('OWNER', 'DISPATCHER', 'STAFF
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
   const b = req.body as Record<string, any>;
   const id = 'mwo-' + crypto.randomUUID();
+  const cost = Number(b.cost ?? 0);
+  const odometerAtService = Number(b.odometerAtService ?? 0);
+  const maintenanceStatuses = ['SCHEDULED', 'IN_PROGRESS', 'COMPLETED'];
+  const maintenanceStatus = String(b.status || 'SCHEDULED').toUpperCase();
+
+  if (!Number.isFinite(cost) || cost < 0 ||
+      !Number.isFinite(odometerAtService) || odometerAtService < 0) {
+    return void res.status(400).json({ error: 'Maintenance cost and odometer must be valid non-negative amounts.' });
+  }
+  if (!maintenanceStatuses.includes(maintenanceStatus)) {
+    return void res.status(400).json({ error: 'Invalid maintenance status.' });
+  }
+  if (b.truckId && !db.prepare('SELECT id FROM trucks WHERE id = ? AND carrier_id = ?').get(b.truckId, carrierId)) {
+    return void res.status(400).json({ error: 'Truck does not belong to this carrier.' });
+  }
+
   const workOrderNumber = nextSequenceId(carrierId, 'HP-MNT');
   const nowIso = new Date().toISOString();
   db.prepare(`
@@ -1730,10 +2210,10 @@ operationsRouter.post('/maintenance', requireRoles('OWNER', 'DISPATCHER', 'STAFF
     String(b.description || ''),
     nowIso,
     b.scheduledDate || nowIso.split('T')[0],
-    Number(b.odometerAtService || 0),
+    odometerAtService,
     String(b.vendorName || ''),
-    Number(b.cost || 0),
-    b.status || 'SCHEDULED',
+    cost,
+    maintenanceStatus,
     String(b.notes || '')
   );
   res.status(201).json({ id, workOrderNumber });
@@ -1742,13 +2222,14 @@ operationsRouter.post('/maintenance', requireRoles('OWNER', 'DISPATCHER', 'STAFF
 operationsRouter.patch('/maintenance/:id/status', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
-  const { status } = req.body as { status?: string };
-  db.prepare('UPDATE maintenance_orders SET status = ?, completed_date = ? WHERE id = ? AND carrier_id = ?').run(
-    status || 'COMPLETED',
-    status === 'COMPLETED' ? new Date().toISOString() : null,
-    req.params.id,
-    carrierId
-  );
+  const status = String((req.body as { status?: string }).status || 'COMPLETED').toUpperCase();
+  if (!['SCHEDULED', 'IN_PROGRESS', 'COMPLETED'].includes(status)) {
+    return void res.status(400).json({ error: 'Invalid maintenance status.' });
+  }
+  const result = db.prepare(
+    'UPDATE maintenance_orders SET status = ?, completed_date = ? WHERE id = ? AND carrier_id = ?'
+  ).run(status, status === 'COMPLETED' ? new Date().toISOString() : null, req.params.id, carrierId);
+  if (result.changes === 0) return void res.status(404).json({ error: 'Maintenance order not found.' });
   res.json({ ok: true });
 });
 
@@ -1763,6 +2244,23 @@ operationsRouter.post('/settlements/generate', requireRoles('OWNER', 'STAFF', 'S
     | { pay_type: string; pay_rate: number }
     | undefined;
   if (!driver) return void res.status(404).json({ error: 'Driver not found.' });
+  if (!['PER_MILE', 'PERCENTAGE', 'HOURLY'].includes(driver.pay_type)) {
+    return void res.status(400).json({ error: 'Driver pay type is invalid.' });
+  }
+  if (!Number.isFinite(Number(driver.pay_rate)) || Number(driver.pay_rate) < 0 ||
+      (driver.pay_type === 'PERCENTAGE' && Number(driver.pay_rate) > 100)) {
+    return void res.status(400).json({ error: 'Driver pay rate is invalid.' });
+  }
+  if (driver.pay_type === 'HOURLY') {
+    return void res.status(400).json({ error: 'Hourly settlement requires recorded work hours and is not supported yet.' });
+  }
+
+  const effectiveWeekEndingDate = weekEndingDate || new Date().toISOString().split('T')[0];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(effectiveWeekEndingDate) ||
+      !Number.isFinite(Date.parse(effectiveWeekEndingDate)) ||
+      new Date(effectiveWeekEndingDate).toISOString().split('T')[0] !== effectiveWeekEndingDate) {
+    return void res.status(400).json({ error: 'Week ending date must be a valid YYYY-MM-DD date.' });
+  }
 
   const driverLoads = db
     .prepare(
@@ -1807,7 +2305,7 @@ operationsRouter.post('/settlements/generate', requireRoles('OWNER', 'STAFF', 'S
       carrierId,
       statementNumber,
       driverId,
-      weekEndingDate || new Date().toISOString().split('T')[0],
+      effectiveWeekEndingDate,
       totalMiles,
       grossPay,
       driverLoads.length,
@@ -1839,94 +2337,382 @@ operationsRouter.post('/settlements/generate', requireRoles('OWNER', 'STAFF', 'S
 operationsRouter.patch('/settlements/:id/status', requireRoles('OWNER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
-  const { status } = req.body as { status?: string };
-  db.prepare('UPDATE settlements SET status = ?, payment_date = ? WHERE id = ? AND carrier_id = ?').run(
-    status || 'PAID',
-    status === 'PAID' ? new Date().toISOString().split('T')[0] : null,
-    req.params.id,
-    carrierId
-  );
+  const status = String((req.body as { status?: string }).status || 'PAID').toUpperCase();
+  if (!['DRAFT', 'APPROVED', 'PAID'].includes(status)) {
+    return void res.status(400).json({ error: 'Invalid settlement status.' });
+  }
+  const settlement = db.prepare(
+    'SELECT status FROM settlements WHERE id = ? AND carrier_id = ?'
+  ).get(req.params.id, carrierId) as { status: string } | undefined;
+  if (!settlement) return void res.status(404).json({ error: 'Settlement not found.' });
+
+  const allowedNextStatus: Record<string, string> = {
+    DRAFT: 'APPROVED',
+    APPROVED: 'PAID',
+  };
+  if (allowedNextStatus[settlement.status] !== status) {
+    return void res.status(409).json({ error: 'Invalid settlement transition. Use DRAFT → APPROVED → PAID.' });
+  }
+
+  const result = db.prepare(
+    'UPDATE settlements SET status = ?, payment_date = ? WHERE id = ? AND carrier_id = ? AND status = ?'
+  ).run(status, status === 'PAID' ? new Date().toISOString().split('T')[0] : null,
+    req.params.id, carrierId, settlement.status);
+  if (result.changes === 0) return void res.status(409).json({ error: 'Settlement status changed. Refresh and try again.' });
   res.json({ ok: true });
 });
 
-// DOCUMENTS WITH REAL DISK UPLOAD STORAGE
-operationsRouter.post('/documents', (req: AuthenticatedRequest, res: Response) => {
+
+// DOCUMENTS WITH LOCAL OR PRIVATE NEON OBJECT STORAGE
+
+const DOCUMENT_CATEGORIES = new Set([
+  'CDL', 'MEDICAL_CARD', 'INSURANCE', 'CAB_CARD', 'IFTA_LICENSE',
+  'ANNUAL_INSPECTION', 'PERMIT', 'BOL', 'POD', 'RATE_CONFIRMATION', 'OTHER',
+]);
+
+const DOCUMENT_ENTITY_TYPES = new Set(['DRIVER', 'TRUCK', 'COMPANY', 'LOAD']);
+
+function isValidDocumentDate(value: unknown): value is string {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00.000Z`);
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+type DocumentStorage = ReturnType<typeof createNeonObjectStorage>;
+
+let documentStorageFactory: () => DocumentStorage | null = () => {
+  const config = getNeonStorageConfig();
+  return config ? createNeonObjectStorage(config) : null;
+};
+
+export function setDocumentStorageFactoryForTests(
+  factory: () => DocumentStorage | null
+): void {
+  if (process.env.NODE_ENV !== 'test') {
+    throw new Error('Document storage injection is only available in tests.');
+  }
+  documentStorageFactory = factory;
+}
+
+export function getDocumentStorage() {
+  return documentStorageFactory();
+}
+
+operationsRouter.post('/documents', async (req: AuthenticatedRequest, res: Response) => {
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
-  const { title, category, issuedDate, expirationDate, entityId, entityType, documentNumber, fileName, mimeType, fileBase64 } =
-    req.body as Record<string, any>;
+  if (!req.body || typeof req.body !== 'object' || Array.isArray(req.body)) {
+    return void res.status(400).json({ error: 'Invalid document request.' });
+  }
 
-  if (!title?.trim()) return void res.status(400).json({ error: 'Document title is required.' });
+  const body = req.body as Record<string, unknown>;
+  const title = typeof body.title === 'string' ? body.title.trim() : '';
+  if (!title || title.length > 200) {
+    return void res.status(400).json({ error: 'Document title must be between 1 and 200 characters.' });
+  }
 
-  const id = 'doc-' + crypto.randomUUID();
-  let storagePath: string | null = null;
-  let fileSizeBytes: number | null = null;
+  const category = body.category === undefined ? 'OTHER' : body.category;
+  const entityType = body.entityType === undefined ? 'COMPANY' : body.entityType;
+  if (typeof category !== 'string' || !DOCUMENT_CATEGORIES.has(category)) {
+    return void res.status(400).json({ error: 'Invalid document category.' });
+  }
+  if (typeof entityType !== 'string' || !DOCUMENT_ENTITY_TYPES.has(entityType)) {
+    return void res.status(400).json({ error: 'Invalid document entity type.' });
+  }
 
-  if (fileBase64 && typeof fileBase64 === 'string') {
-    const cleanB64 = fileBase64.includes(',') ? fileBase64.split(',')[1] : fileBase64;
-    const buf = Buffer.from(cleanB64, 'base64');
-    if (buf.length > 10 * 1024 * 1024) {
-      res.status(413).json({ error: 'Uploaded file exceeds 10 MB limit.' });
-      return;
+  const today = new Date().toISOString().split('T')[0];
+  const issuedDate = body.issuedDate === undefined ? today : body.issuedDate;
+  const expirationDate = body.expirationDate === undefined ? today : body.expirationDate;
+  if (!isValidDocumentDate(issuedDate) || !isValidDocumentDate(expirationDate)) {
+    return void res.status(400).json({ error: 'Document dates must be valid YYYY-MM-DD dates.' });
+  }
+
+  const entityId = body.entityId === undefined ? carrierId : body.entityId;
+  const documentNumber = body.documentNumber === undefined ? null : body.documentNumber;
+  if (typeof entityId !== 'string' || !entityId.trim() || entityId.length > 200) {
+    return void res.status(400).json({ error: 'Invalid document entity.' });
+  }
+
+  const normalizedEntityId = entityId.trim();
+  let entityBelongsToCarrier = false;
+  if (entityType === 'COMPANY') {
+    entityBelongsToCarrier = normalizedEntityId === carrierId;
+  } else {
+    const entityTables: Record<string, string> = {
+      DRIVER: 'drivers', TRUCK: 'trucks', LOAD: 'loads',
+    };
+    const table = entityTables[entityType];
+    if (table) {
+      entityBelongsToCarrier = Boolean(db.prepare(
+        `SELECT id FROM ${table} WHERE id = ? AND carrier_id = ?`
+      ).get(normalizedEntityId, carrierId));
     }
-    const safeExt = path.extname(String(fileName || 'file.bin')).replace(/[^a-zA-Z0-9.]/g, '') || '.bin';
-    const relPath = `${carrierId}_${id}${safeExt}`;
-    fs.writeFileSync(path.join(UPLOADS_DIR, relPath), buf);
-    storagePath = relPath;
-    fileSizeBytes = buf.length;
+  }
+  if (!entityBelongsToCarrier) {
+    return void res.status(400).json({
+      error: 'Document entity does not belong to this carrier workspace.',
+    });
   }
 
-  db.prepare(`
-    INSERT INTO documents (
-      id, carrier_id, title, category, issued_date, expiration_date, entity_id,
-      entity_type, document_number, file_name, mime_type, file_size_bytes, storage_path, verified, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
-  `).run(
+  if (documentNumber !== null &&
+      (typeof documentNumber !== 'string' || documentNumber.length > 100)) {
+    return void res.status(400).json({ error: 'Invalid document number.' });
+  }
+
+  const hasFileData = body.fileBase64 !== undefined && body.fileBase64 !== null;
+  const hasFileMetadata = body.fileName !== undefined || body.mimeType !== undefined;
+  if (!hasFileData && hasFileMetadata) {
+    return void res.status(400).json({ error: 'File content is required when file metadata is supplied.' });
+  }
+
+  let validatedFile: ReturnType<typeof validateDocumentUpload> | null = null;
+  if (hasFileData) {
+    validatedFile = validateDocumentUpload({
+      fileBase64: body.fileBase64,
+      fileName: body.fileName,
+      mimeType: body.mimeType,
+    });
+    if (!validatedFile.ok) {
+      return void res.status(validatedFile.status).json({ error: validatedFile.error });
+    }
+  }
+
+  const id = `doc-${crypto.randomUUID()}`;
+  let storagePath: string | null = null;
+  let fullPath: string | null = null;
+  let cloudStorage: ReturnType<typeof createNeonObjectStorage> | null = null;
+  let cloudKey: string | null = null;
+  let fileCreated = false;
+
+  try {
+    if (validatedFile) {
+      cloudStorage = getDocumentStorage();
+
+      if (cloudStorage) {
+        cloudKey = `carriers/${encodeURIComponent(carrierId)}/documents/${id}${validatedFile.extension}`;
+        await cloudStorage.put(cloudKey, validatedFile.buffer, validatedFile.mimeType);
+        storagePath = `neon:${cloudKey}`;
+      } else {
+        const localName = `${id}${validatedFile.extension}`;
+        fullPath = resolveDocumentStoragePath(UPLOADS_DIR, localName);
+        if (!fullPath) {
+          return void res.status(400).json({ error: 'Invalid document storage path.' });
+        }
+        fs.writeFileSync(fullPath, validatedFile.buffer, { flag: 'wx', mode: 0o600 });
+        fileCreated = true;
+        storagePath = localName;
+      }
+    }
+
+    db.prepare(`
+      INSERT INTO documents (
+        id, carrier_id, title, category, issued_date, expiration_date, entity_id,
+        entity_type, document_number, file_name, mime_type, file_size_bytes,
+        storage_path, verified, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `).run(
+      id, carrierId, title, category, issuedDate, expirationDate,
+      normalizedEntityId, entityType, documentNumber,
+      validatedFile?.fileName ?? null,
+      validatedFile?.mimeType ?? null,
+      validatedFile?.buffer.length ?? null,
+      storagePath, new Date().toISOString()
+    );
+  } catch {
+    if (fileCreated && fullPath) {
+      try { fs.unlinkSync(fullPath); } catch {
+        console.error('[HaulPilot Documents] Local upload cleanup failed.');
+      }
+    }
+    if (cloudStorage && cloudKey) {
+      try { await cloudStorage.delete(cloudKey); } catch {
+        console.error('[HaulPilot Documents] Cloud upload cleanup failed.');
+      }
+    }
+    console.error('[HaulPilot Documents] Document creation failed.');
+    return void res.status(500).json({ error: 'Document could not be saved.' });
+  }
+
+  return void res.status(201).json({
     id,
-    carrierId,
-    title.trim(),
-    category || 'OTHER',
-    issuedDate || new Date().toISOString().split('T')[0],
-    expirationDate || new Date().toISOString().split('T')[0],
-    entityId || carrierId,
-    entityType || 'COMPANY',
-    documentNumber || null,
-    fileName || null,
-    mimeType || null,
-    fileSizeBytes,
-    storagePath,
-    new Date().toISOString()
-  );
-
-  res.status(201).json({ id, fileUrl: storagePath ? `/api/documents/${id}/file` : undefined });
+    fileUrl: storagePath ? `/api/documents/${id}/file` : undefined,
+  });
 });
 
-operationsRouter.get('/documents/:id/file', (req: AuthenticatedRequest, res: Response) => {
+operationsRouter.get('/documents/:id/file', async (req: AuthenticatedRequest, res: Response) => {
   const carrierId = getEffectiveCarrierId(req);
   if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
-  const row = db
-    .prepare('SELECT storage_path, file_name, mime_type FROM documents WHERE id = ? AND carrier_id = ?')
-    .get(req.params.id, carrierId) as { storage_path: string | null; file_name: string | null; mime_type: string | null } | undefined;
-  if (!row || !row.storage_path) return void res.status(404).json({ error: 'Uploaded file not found.' });
-  const fullPath = path.join(UPLOADS_DIR, row.storage_path);
-  if (!fs.existsSync(fullPath)) return void res.status(404).json({ error: 'Stored file missing on disk.' });
-  if (row.mime_type) res.type(row.mime_type);
-  res.download(fullPath, row.file_name || row.storage_path);
-});
 
-operationsRouter.delete('/documents/:id', requireRoles('OWNER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
-  const carrierId = getEffectiveCarrierId(req);
-  if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
-  const row = db.prepare('SELECT storage_path FROM documents WHERE id = ? AND carrier_id = ?').get(req.params.id, carrierId) as
-    | { storage_path: string | null }
+  const row = db.prepare(
+    'SELECT storage_path, file_name FROM documents WHERE id = ? AND carrier_id = ?'
+  ).get(req.params.id, carrierId) as
+    | { storage_path: string | null; file_name: string | null }
     | undefined;
-  if (row?.storage_path) {
-    const fp = path.join(UPLOADS_DIR, row.storage_path);
-    if (fs.existsSync(fp)) fs.unlinkSync(fp);
+
+  if (!row?.storage_path) {
+    return void res.status(404).json({ error: 'Uploaded file not found.' });
   }
-  db.prepare('DELETE FROM documents WHERE id = ? AND carrier_id = ?').run(req.params.id, carrierId);
-  res.json({ ok: true });
+
+  const downloadName = path.basename(row.file_name || row.storage_path)
+    .replace(/[\r\n"]/g, '_').slice(0, 150) || 'document';
+
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+
+  if (row.storage_path.startsWith('neon:')) {
+    const key = row.storage_path.slice(5);
+    try {
+      const storage = getDocumentStorage();
+      if (!storage) {
+        return void res.status(503).json({ error: 'Document storage is unavailable.' });
+      }
+      const stored = await storage.get(key);
+      if (stored.body.length > 10 * 1024 * 1024) {
+        return void res.status(413).json({ error: 'Stored document exceeds the permitted size.' });
+      }
+      res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
+      return void res.status(200).send(stored.body);
+    } catch {
+      console.error('[HaulPilot Documents] Cloud download failed.');
+      return void res.status(502).json({ error: 'Uploaded file could not be retrieved.' });
+    }
+  }
+
+  const fullPath = resolveDocumentStoragePath(UPLOADS_DIR, row.storage_path);
+  if (!fullPath) {
+    console.error('[HaulPilot Documents] Unsafe stored file path rejected.');
+    return void res.status(404).json({ error: 'Uploaded file not found.' });
+  }
+
+  try {
+    if (!fs.statSync(fullPath).isFile()) {
+      return void res.status(404).json({ error: 'Uploaded file not found.' });
+    }
+  } catch {
+    return void res.status(404).json({ error: 'Uploaded file not found.' });
+  }
+
+  return void res.download(fullPath, downloadName);
 });
+
+
+operationsRouter.delete(
+  '/documents/:id',
+  requireRoles('OWNER', 'STAFF', 'SUPER_ADMIN'),
+  async (req: AuthenticatedRequest, res: Response) => {
+    const carrierId = getEffectiveCarrierId(req);
+    if (!carrierId) {
+      return void res.status(400).json({ error: 'Carrier workspace required.' });
+    }
+
+    let row: { storage_path: string | null } | undefined;
+
+    try {
+      db.exec('BEGIN IMMEDIATE');
+
+      row = db.prepare(
+        'SELECT storage_path FROM documents WHERE id = ? AND carrier_id = ?'
+      ).get(req.params.id, carrierId) as
+        | { storage_path: string | null }
+        | undefined;
+
+      if (!row) {
+        db.exec('COMMIT');
+        return void res.status(404).json({ error: 'Document not found.' });
+      }
+
+      if (row.storage_path?.startsWith('neon:')) {
+        const storageKey = row.storage_path.slice(5);
+
+        if (
+          !storageKey ||
+          storageKey.length > 900 ||
+          storageKey.startsWith('/') ||
+          storageKey.includes('\\') ||
+          storageKey.split('/').some(
+            part => !part || part === '.' || part === '..'
+          )
+        ) {
+          throw new Error('Invalid cloud storage key.');
+        }
+
+        const now = new Date().toISOString();
+
+        db.prepare(`
+          INSERT OR IGNORE INTO document_storage_cleanup (
+            id, carrier_id, storage_key, status, attempts,
+            next_attempt_at, lease_until, last_error, created_at, updated_at
+          ) VALUES (?, ?, ?, 'PENDING', 0, ?, NULL, '', ?, ?)
+        `).run(
+          crypto.randomUUID(),
+          carrierId,
+          storageKey,
+          now,
+          now,
+          now
+        );
+      }
+
+      const deleted = db.prepare(
+        'DELETE FROM documents WHERE id = ? AND carrier_id = ?'
+      ).run(req.params.id, carrierId);
+
+      if (deleted.changes !== 1) {
+        throw new Error('Document deletion conflict.');
+      }
+
+      db.exec('COMMIT');
+    } catch {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback errors.
+      }
+
+      console.error('[HaulPilot Documents] Deletion transaction failed.');
+      return void res.status(500).json({
+        error: 'Document could not be deleted. Please try again.'
+      });
+    }
+
+    if (row.storage_path?.startsWith('neon:')) {
+      try {
+        await processPendingDocumentStorageCleanup(
+          () => {
+            const storage = getDocumentStorage();
+            return storage
+              ? { delete: (key: string) => storage.delete(key) }
+              : null;
+          },
+          { limit: 1, carrierId }
+        );
+      } catch {
+        console.error('[HaulPilot Documents] Queued cleanup attempt failed.');
+      }
+    } else if (row.storage_path) {
+      const fullPath = resolveDocumentStoragePath(
+        UPLOADS_DIR,
+        row.storage_path
+      );
+
+      if (fullPath) {
+        try {
+          fs.unlinkSync(fullPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+            console.error('[HaulPilot Documents] Local cleanup failed.');
+          }
+        }
+      } else {
+        console.error('[HaulPilot Documents] Unsafe local file path rejected.');
+      }
+    }
+
+    return void res.json({ ok: true });
+  }
+);
+
 
 // INVOICES (atomic HP-INV-0001)
 operationsRouter.post('/invoices', requireRoles('OWNER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
@@ -2273,42 +3059,6 @@ operationsRouter.post('/insurance', requireRoles('OWNER', 'STAFF', 'SUPER_ADMIN'
     b.contactPhone || ''
   );
   res.status(201).json({ id });
-});
-
-// RENEWALS
-operationsRouter.post('/renewals', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
-  const carrierId = getEffectiveCarrierId(req);
-  if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
-  const b = req.body as Record<string, any>;
-  const id = 'rnw-' + crypto.randomUUID();
-  db.prepare(`
-    INSERT INTO renewals (id, carrier_id, category, title, entity_name, entity_type, expiration_date, days_remaining, status, responsible_person, document_ref)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    id,
-    carrierId,
-    b.category || 'PERMIT',
-    b.title || '',
-    b.entityName || '',
-    b.entityType || 'TRUCK',
-    b.expirationDate || new Date().toISOString().split('T')[0],
-    daysBetweenToday(b.expirationDate || ''),
-    'CURRENT',
-    b.responsiblePerson || '',
-    b.documentRef || null
-  );
-  res.status(201).json({ id });
-});
-
-operationsRouter.patch('/renewals/:id/status', requireRoles('OWNER', 'DISPATCHER', 'STAFF', 'SUPER_ADMIN'), (req: AuthenticatedRequest, res: Response) => {
-  const carrierId = getEffectiveCarrierId(req);
-  if (!carrierId) return void res.status(400).json({ error: 'Carrier workspace required.' });
-  db.prepare('UPDATE renewals SET status = ? WHERE id = ? AND carrier_id = ?').run(
-    req.body.status || 'CURRENT',
-    req.params.id,
-    carrierId
-  );
-  res.json({ ok: true });
 });
 
 // BROKERS (atomic HP-BRK-0001)

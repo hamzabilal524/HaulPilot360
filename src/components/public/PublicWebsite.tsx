@@ -32,7 +32,6 @@ export const PublicWebsite: React.FC = () => {
   } = useTrucking();
 
   const [activeTab, setActiveTab] = useState<'map' | 'hos' | 'dispatch' | 'ifta'>('map');
-  const [billingCycle, setBillingCycle] = useState<'MONTHLY' | 'ANNUAL'>('MONTHLY');
   const [openFaq, setOpenFaq] = useState<number | null>(0);
   const [showContactModal, setShowContactModal] = useState(false);
   const [showLegalModal, setShowLegalModal] = useState<string | null>(null);
@@ -508,33 +507,14 @@ export const PublicWebsite: React.FC = () => {
           <div className="text-xs font-mono uppercase tracking-wider text-amber-400">SaaS Subscriptions</div>
           <h2 className="text-3xl font-extrabold text-white mt-1">Plans for Owner-Operators and Enterprise Fleets</h2>
           <p className="text-sm text-slate-400 mt-2">
-            Switch between monthly and annual billing. Verified via Stripe Checkout upon workspace registration.
+            Simple pricing: $10 per active truck per month. Drivers are included at no extra charge.
           </p>
 
-          <div className="mt-6 inline-flex items-center p-1 rounded-xl bg-slate-900 border border-slate-800">
-            <button
-              onClick={() => setBillingCycle('MONTHLY')}
-              className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                billingCycle === 'MONTHLY' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Monthly Billing
-            </button>
-            <button
-              onClick={() => setBillingCycle('ANNUAL')}
-              className={`px-4 py-1.5 rounded-lg text-xs font-bold transition-all ${
-                billingCycle === 'ANNUAL' ? 'bg-amber-500 text-slate-950' : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              Annual Billing (Save ~17%)
-            </button>
-          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
           {visiblePlans.map((plan) => {
-            const displayPrice =
-              billingCycle === 'MONTHLY' ? plan.monthlyPrice : Math.round(plan.annualPrice / 12);
+            const displayPrice = plan.monthlyPrice;
 
             return (
               <div
@@ -552,11 +532,7 @@ export const PublicWebsite: React.FC = () => {
                 <div>
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-bold text-amber-400 uppercase tracking-wider">{plan.id}</span>
-                    {plan.trialPeriodDays && plan.trialPeriodDays > 0 ? (
-                      <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 text-[10px] font-mono font-bold">
-                        {plan.trialPeriodDays}-Day Trial
-                      </span>
-                    ) : null}
+
                   </div>
                   <h3 className="text-2xl font-bold text-white mt-1">{plan.name}</h3>
                   <div className="mt-4 flex items-baseline gap-1">
@@ -568,7 +544,7 @@ export const PublicWebsite: React.FC = () => {
                       <>
                         <span className="text-4xl font-extrabold text-white font-mono">${displayPrice}</span>
                         <span className="text-xs text-slate-400">
-                          / mo {billingCycle === 'ANNUAL' ? `($${plan.annualPrice}/yr)` : ''}
+                          / month per active truck
                         </span>
                       </>
                     )}
@@ -591,7 +567,7 @@ export const PublicWebsite: React.FC = () => {
                 </div>
 
                 <button
-                  onClick={() => openRegistrationWithPlan(plan.id, billingCycle)}
+                  onClick={() => openRegistrationWithPlan(plan.id, 'MONTHLY')}
                   className={`mt-8 w-full py-2.5 rounded-xl font-bold text-xs transition-colors ${
                     plan.isPopular
                       ? 'bg-amber-500 text-slate-950 hover:bg-amber-400'

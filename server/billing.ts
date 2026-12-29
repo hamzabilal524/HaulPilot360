@@ -50,6 +50,47 @@ export function getBillingConfigStatus() {
   };
 }
 
+
+// Keep Stripe quantity aligned with active trucks. Changes apply at the next renewal.
+export async function syncPerTruckSubscriptionQuantity(
+  carrierId: string
+): Promise<{ synced: boolean; skipped?: string }> {
+  const carrier = db.prepare(
+    'SELECT plan_id, subscription_id FROM carriers WHERE id = ?'
+  ).get(carrierId) as { plan_id: string; subscription_id: string | null } | undefined;
+
+  if (!carrier?.subscription_id) return { synced: false, skipped: 'No Stripe subscription is linked.' };
+  if (carrier.plan_id !== 'PER_TRUCK') return { synced: false, skipped: 'Legacy subscription left unchanged.' };
+
+  const stripe = getStripeClient();
+  if (!stripe) throw new Error('Stripe is not configured.');
+
+  const activeTruckCount = Number((db.prepare(
+    "SELECT COUNT(*) AS count FROM trucks WHERE carrier_id = ? AND UPPER(status) = 'ACTIVE'"
+  ).get(carrierId) as { count: number }).count || 0);
+
+  if (activeTruckCount < 1) {
+    throw new Error('A subscribed carrier must keep at least one active truck. Cancel the subscription before removing the final active truck.');
+  }
+
+  const subscription = await stripe.subscriptions.retrieve(carrier.subscription_id);
+  if (['canceled', 'incomplete_expired'].includes(subscription.status)) {
+    return { synced: false, skipped: `Stripe subscription is ${subscription.status}.` };
+  }
+
+  const item = subscription.items.data[0];
+  if (!item) throw new Error('Stripe subscription has no billable item to update.');
+  if (item.quantity === activeTruckCount) return { synced: true };
+
+  await stripe.subscriptions.update(carrier.subscription_id, {
+    items: [{ id: item.id, quantity: activeTruckCount }],
+    proration_behavior: 'none',
+    metadata: { ...subscription.metadata, activeTruckCount: String(activeTruckCount) },
+  });
+
+  return { synced: true };
+}
+
 export function validateCouponCode(codeInput: string) {
   const code = codeInput.trim().toUpperCase();
   if (!code) return null;
@@ -78,15 +119,16 @@ export function validateCouponCode(codeInput: string) {
   };
 }
 
+
 export async function createCheckoutSessionHandler(req: AuthenticatedRequest, res: Response): Promise<void> {
   const stripe = getStripeClient();
   const status = getBillingConfigStatus();
+
   if (!stripe) {
     res.status(503).json({
       configured: false,
       missingKeys: status.missingKeys,
-      error:
-        'Stripe payments are not configured on this server yet. Set STRIPE_SECRET_KEY and STRIPE_WEBHOOK_SECRET to enable real checkout.',
+      error: 'Stripe payments are not configured on this server yet.',
     });
     return;
   }
@@ -103,45 +145,49 @@ export async function createCheckoutSessionHandler(req: AuthenticatedRequest, re
     discountCode?: string;
   };
 
-  const plan = db.prepare('SELECT * FROM subscription_plans WHERE id = ?').get(planId || 'PROFESSIONAL') as
+  if (planId && planId !== 'PER_TRUCK') {
+    res.status(400).json({ error: 'Only the Per Truck subscription is available.' });
+    return;
+  }
+
+  if (billingCycle === 'ANNUAL') {
+    res.status(400).json({ error: 'Only monthly billing is available.' });
+    return;
+  }
+
+  const truckRow = db.prepare(
+    "SELECT COUNT(*) AS count FROM trucks WHERE carrier_id = ? AND UPPER(status) = 'ACTIVE'"
+  ).get(carrierId) as { count: number };
+
+  const activeTruckCount = Number(truckRow?.count || 0);
+
+  if (activeTruckCount < 1) {
+    res.status(400).json({ error: 'Add at least one active truck before starting a subscription.' });
+    return;
+  }
+
+  const plan = db.prepare(
+    'SELECT id, name, monthly_price, is_active FROM subscription_plans WHERE id = ?'
+  ).get('PER_TRUCK') as
+    | { id: string; name: string; monthly_price: number; is_active: number }
+    | undefined;
+
+  if (!plan || !plan.is_active || Number(plan.monthly_price) !== 10) {
+    res.status(503).json({ error: 'The Per Truck subscription is not configured correctly.' });
+    return;
+  }
+
+  const carrier = db.prepare(
+    'SELECT id, name, email, stripe_customer_id, subscription_id, subscription_status FROM carriers WHERE id = ?'
+  ).get(carrierId) as
     | {
         id: string;
         name: string;
-        monthly_price: number;
-        annual_price: number;
-        stripe_monthly_price_id: string | null;
-        stripe_annual_price_id: string | null;
+        email: string;
+        stripe_customer_id: string | null;
+        subscription_id: string | null;
+        subscription_status: string;
       }
-    | undefined;
-
-  if (!plan) {
-    res.status(404).json({ error: 'Selected subscription plan not found.' });
-    return;
-  }
-
-  const cycle = billingCycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY';
-  let basePrice = cycle === 'ANNUAL' ? plan.annual_price : plan.monthly_price;
-
-  let appliedDiscountCode = '';
-  if (discountCode) {
-    const coupon = validateCouponCode(discountCode);
-    if (!coupon) {
-      res.status(400).json({ error: 'Discount code is invalid or expired.' });
-      return;
-    }
-    basePrice = Math.max(0, Number((basePrice * (1 - coupon.percentOff / 100)).toFixed(2)));
-    appliedDiscountCode = coupon.code;
-  }
-
-  if (basePrice <= 0) {
-    res.status(400).json({
-      error: 'Zero-dollar plans do not require Stripe Checkout. Choose a paid subscription tier to check out.',
-    });
-    return;
-  }
-
-  const carrier = db.prepare('SELECT id, name, email, stripe_customer_id FROM carriers WHERE id = ?').get(carrierId) as
-    | { id: string; name: string; email: string; stripe_customer_id: string | null }
     | undefined;
 
   if (!carrier) {
@@ -149,29 +195,58 @@ export async function createCheckoutSessionHandler(req: AuthenticatedRequest, re
     return;
   }
 
-  const appUrl = process.env.APP_URL?.trim() || `${req.protocol}://${req.get('host')}`;
-  const configuredPriceId = cycle === 'ANNUAL' ? plan.stripe_annual_price_id : plan.stripe_monthly_price_id;
+  if (
+    carrier.subscription_id &&
+    ['ACTIVE', 'PAST_DUE', 'GRACE_PERIOD'].includes(
+      String(carrier.subscription_status).toUpperCase()
+    )
+  ) {
+    res.status(409).json({
+      error: 'An existing subscription is already attached to this carrier. Manage the current subscription instead of creating a duplicate.',
+    });
+    return;
+  }
 
-  const lineItems: Stripe.Checkout.SessionCreateParams.LineItem[] = configuredPriceId && !appliedDiscountCode
-    ? [{ price: configuredPriceId, quantity: 1 }]
-    : [
-        {
-          price_data: {
-            currency: 'usd',
-            recurring: {
-              interval: cycle === 'ANNUAL' ? 'year' : 'month',
-            },
-            product_data: {
-              name: `HaulPilot 360 — ${plan.name}`,
-              description: `${cycle === 'ANNUAL' ? 'Annual' : 'Monthly'} SaaS Carrier Subscription${
-                appliedDiscountCode ? ` (Promo ${appliedDiscountCode})` : ''
-              }`,
-            },
-            unit_amount: Math.round(basePrice * 100),
-          },
-          quantity: 1,
+  let unitPrice = 10;
+  let appliedDiscountCode = '';
+
+  if (discountCode) {
+    const coupon = validateCouponCode(discountCode);
+
+    if (!coupon) {
+      res.status(400).json({ error: 'Discount code is invalid or expired.' });
+      return;
+    }
+
+    unitPrice = Math.max(
+      0,
+      Number((unitPrice * (1 - coupon.percentOff / 100)).toFixed(2))
+    );
+    appliedDiscountCode = coupon.code;
+  }
+
+  if (unitPrice <= 0) {
+    res.status(400).json({ error: 'The discounted subscription amount must be greater than zero.' });
+    return;
+  }
+
+  const monthlyTotal = Number((unitPrice * activeTruckCount).toFixed(2));
+  const appUrl = process.env.APP_URL?.trim() || `${req.protocol}://${req.get('host')}`;
+
+  const lineItems: Stripe.Checkout.SessionCreateParams.LineItem[] = [
+    {
+      price_data: {
+        currency: 'usd',
+        recurring: { interval: 'month' },
+        product_data: {
+          name: 'HaulPilot 360 - Per Truck',
+          description: `$${unitPrice.toFixed(2)} per active truck per month`,
         },
-      ];
+        unit_amount: Math.round(unitPrice * 100),
+      },
+      quantity: activeTruckCount,
+    },
+  ];
 
   try {
     const session = await stripe.checkout.sessions.create({
@@ -183,16 +258,20 @@ export async function createCheckoutSessionHandler(req: AuthenticatedRequest, re
       cancel_url: `${appUrl}/?checkout=cancelled`,
       metadata: {
         carrierId: carrier.id,
-        planId: plan.id,
-        billingCycle: cycle,
+        planId: 'PER_TRUCK',
+        billingCycle: 'MONTHLY',
         discountCode: appliedDiscountCode,
-        amountUsd: String(basePrice),
+        amountUsd: String(monthlyTotal),
+        activeTruckCount: String(activeTruckCount),
+        unitPriceUsd: String(unitPrice),
       },
       subscription_data: {
         metadata: {
           carrierId: carrier.id,
-          planId: plan.id,
-          billingCycle: cycle,
+          planId: 'PER_TRUCK',
+          billingCycle: 'MONTHLY',
+          activeTruckCount: String(activeTruckCount),
+          unitPriceUsd: String(unitPrice),
         },
       },
     });
@@ -204,10 +283,16 @@ export async function createCheckoutSessionHandler(req: AuthenticatedRequest, re
       action: 'STRIPE_CHECKOUT_INITIATED',
       resourceType: 'SUBSCRIPTION',
       resourceId: session.id,
-      details: `Initiated Stripe Checkout for ${plan.id} (${cycle}) at $${basePrice.toFixed(2)}`,
+      details: `Per Truck checkout: ${activeTruckCount} active trucks at $${unitPrice.toFixed(2)} each; monthly total $${monthlyTotal.toFixed(2)}.`,
     });
 
-    res.json({ checkoutUrl: session.url, sessionId: session.id });
+    res.json({
+      checkoutUrl: session.url,
+      sessionId: session.id,
+      activeTruckCount,
+      unitPriceUsd: unitPrice,
+      monthlyTotalUsd: monthlyTotal,
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Unable to create Stripe Checkout session.';
     res.status(502).json({ error: message });
@@ -315,21 +400,19 @@ export function handleStripeWebhook(req: Request, res: Response): void {
     carrierId = meta.carrierId || '';
 
     if (event.type === 'checkout.session.completed') {
-      const planId = meta.planId || 'PROFESSIONAL';
-      const billingCycle = meta.billingCycle === 'ANNUAL' ? 'ANNUAL' : 'MONTHLY';
+      const planId = meta.planId;
+      const billingCycle = meta.billingCycle;
+      if (planId !== 'PER_TRUCK' || billingCycle !== 'MONTHLY') {
+        throw new Error('Stripe Checkout metadata must specify PER_TRUCK and MONTHLY.');
+      }
       const stripeCustomerId = typeof obj.customer === 'string' ? obj.customer : null;
       const subscriptionId = typeof obj.subscription === 'string' ? obj.subscription : null;
-      const amountPaid = typeof obj.amount_total === 'number' ? obj.amount_total / 100 : Number(meta.amountUsd || 0);
       const discountCode = meta.discountCode || '';
 
       if (carrierId) {
         const now = new Date();
         const periodEnd = new Date(now);
-        if (billingCycle === 'ANNUAL') {
-          periodEnd.setFullYear(periodEnd.getFullYear() + 1);
-        } else {
-          periodEnd.setMonth(periodEnd.getMonth() + 1);
-        }
+        periodEnd.setMonth(periodEnd.getMonth() + 1);
 
         db.prepare(`
           UPDATE carriers
@@ -346,24 +429,6 @@ export function handleStripeWebhook(req: Request, res: Response): void {
           now.toISOString(),
           periodEnd.toISOString(),
           carrierId
-        );
-
-        const txnNumber = nextSequenceIdInternal(carrierId, 'HP-PAY');
-        db.prepare(`
-          INSERT INTO payment_transactions (
-            id, carrier_id, transaction_id, stripe_session_id, amount, currency,
-            billing_cycle, plan_id, status, payment_method, description, created_at
-          ) VALUES (?, ?, ?, ?, ?, 'USD', ?, ?, 'SUCCEEDED', 'Stripe Hosted Checkout', ?, ?)
-        `).run(
-          'txn-' + crypto.randomUUID(),
-          carrierId,
-          txnNumber,
-          String(obj.id || ''),
-          amountPaid,
-          billingCycle,
-          planId,
-          `HaulPilot 360 ${planId} (${billingCycle}) — Verified via Stripe`,
-          now.toISOString()
         );
 
         if (discountCode) {

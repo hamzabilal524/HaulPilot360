@@ -15,7 +15,8 @@ import { authRouter } from './routes/auth.ts';
 import { operationsRouter } from './routes/operations.ts';
 import { adminRouter } from './routes/admin.ts';
 import { mapsRouter } from './routes/maps.ts';
-
+import { cronRouter } from './routes/cron.ts';
+import { hasValidWeatherCoordinates } from './weather.ts';
 let initialized = false;
 
 export function createApp(): express.Express {
@@ -97,14 +98,14 @@ export function createApp(): express.Express {
   app.get('/api/weather', async (req: Request, res: Response) => {
     const lat = Number(req.query.lat);
     const lng = Number(req.query.lng);
-    if (Number.isNaN(lat) || Number.isNaN(lng)) {
+    if (!hasValidWeatherCoordinates(req.query.lat, req.query.lng)) {
       res.json({ available: false, alerts: [], reason: 'GPS coordinates required for live weather alerts.' });
       return;
     }
 
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5000);
     try {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 5000);
       const nwsUrl = `https://api.weather.gov/alerts/active?point=${lat.toFixed(4)},${lng.toFixed(4)}`;
       const response = await fetch(nwsUrl, {
         headers: {
@@ -113,7 +114,6 @@ export function createApp(): express.Express {
         },
         signal: controller.signal,
       });
-      clearTimeout(timer);
 
       if (!response.ok) {
         res.json({ available: false, alerts: [], reason: `NWS weather feed HTTP ${response.status}` });
@@ -150,6 +150,8 @@ export function createApp(): express.Express {
       res.json({ available: true, alerts, fetchedAt: new Date().toISOString() });
     } catch {
       res.json({ available: false, alerts: [], reason: 'Weather feed unreachable or timed out.' });
+    } finally {
+      clearTimeout(timer);
     }
   });
 
@@ -177,11 +179,12 @@ export function createApp(): express.Express {
   app.use('/api/maps', mapsRouter);
   app.use('/api/auth', authRouter);
   app.use('/api/admin', adminRouter);
+  app.use('/api/cron', cronRouter);
   app.use('/api', operationsRouter);
 
   app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
     console.error('[HaulPilot Server Error]', err);
-    res.status(500).json({ error: err.message || 'Internal server error' });
+    res.status(500).json({ error: 'An unexpected server error occurred. Please try again.' });
   });
 
   return app;

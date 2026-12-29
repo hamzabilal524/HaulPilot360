@@ -417,7 +417,16 @@ export type SubscriptionLifecycleStatus =
 
 export interface CarrierAccount {
   id: string;
+  activeTruckCount?: number;
   name: string;
+  brandName: string;
+  logoUrl: string;
+  primaryColor: string;
+  accentColor: string;
+  subdomain: string;
+  customDomain: string;
+  whiteLabelEnabled: boolean;
+  brandingMode: 'SHARED' | 'WHITE_LABEL';
   dotNumber: string;
   mcNumber: string;
   address: string;

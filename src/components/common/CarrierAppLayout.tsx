@@ -64,6 +64,10 @@ export const CarrierAppLayout: React.FC<{ children: React.ReactNode }> = ({ chil
     trucks,
     cmsConfig,
   } = useTrucking();
+  const carrierBrandName = activeCarrier.brandName?.trim() || activeCarrier.name || cmsConfig.brandName || 'HaulPilot 360';
+  const carrierPrimaryColor = /^#[0-9A-Fa-f]{6}$/.test(activeCarrier.primaryColor || '') ? activeCarrier.primaryColor : '#101C2C';
+  const carrierAccentColor = /^#[0-9A-Fa-f]{6}$/.test(activeCarrier.accentColor || '') ? activeCarrier.accentColor : '#2563EB';
+  const carrierInitials = carrierBrandName.trim().split(/\s+/).slice(0, 2).map((part) => part[0]).join('').toUpperCase();
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
@@ -255,7 +259,7 @@ export const CarrierAppLayout: React.FC<{ children: React.ReactNode }> = ({ chil
     <div className="min-h-screen bg-[#0B1420] text-slate-100 flex flex-col font-sans transition-colors">
       
       {/* EXECUTIVE TOP HEADER BAR */}
-      <header className="sticky top-0 z-40 w-full bg-[#101C2C]/95 backdrop-blur border-b border-slate-800 h-16 flex items-center justify-between px-4 sm:px-6 shadow-md">
+      <header className="sticky top-0 z-40 w-full backdrop-blur border-b border-slate-800 h-16 flex items-center justify-between px-4 sm:px-6 shadow-md" style={{ backgroundColor: carrierPrimaryColor }}>
         
         {/* Left: Hamburger & Carrier Identity */}
         <div className="flex items-center gap-3">
@@ -282,13 +286,13 @@ export const CarrierAppLayout: React.FC<{ children: React.ReactNode }> = ({ chil
               onClick={() => setCarrierDropdownOpen(!carrierDropdownOpen)}
               className="flex items-center gap-2.5 text-left p-1.5 rounded-xl hover:bg-slate-800/80 transition-colors group"
             >
-              <div className="w-8 h-8 rounded-lg bg-[#F28C28] flex items-center justify-center text-black font-black text-xs shadow-md shadow-orange-500/20">
-                HP
+              <div className="w-8 h-8 rounded-lg flex items-center justify-center overflow-hidden text-white font-black text-xs shadow-md" style={{ backgroundColor: carrierAccentColor }}>
+                {activeCarrier.logoUrl ? <img src={activeCarrier.logoUrl} alt={carrierBrandName + ' logo'} className="w-full h-full object-contain" /> : carrierInitials}
               </div>
               <div>
                 <div className="flex items-center gap-1.5">
                   <span className="font-extrabold text-white text-sm tracking-tight group-hover:text-[#FFAA4C] transition-colors truncate max-w-[180px] sm:max-w-[240px]">
-                    {activeCarrier.name}
+                    {carrierBrandName}
                   </span>
                   <ChevronDown className="w-3.5 h-3.5 text-slate-400 group-hover:text-white" />
                 </div>
@@ -627,7 +631,7 @@ export const CarrierAppLayout: React.FC<{ children: React.ReactNode }> = ({ chil
               <div className="flex items-center justify-between">
                 <div>
                   <span className="block font-bold text-white truncate text-[11px]">
-                    {activeCarrier.name}
+                    {carrierBrandName}
                   </span>
                   <span className="text-[10px] font-mono text-[#FFAA4C]">
                     {activeCarrier.planId} Edition
@@ -660,11 +664,11 @@ export const CarrierAppLayout: React.FC<{ children: React.ReactNode }> = ({ chil
               <div className="space-y-4">
                 <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                   <div className="flex items-center gap-2">
-                    <div className="w-8 h-8 rounded-lg bg-[#F28C28] flex items-center justify-center font-black text-black">
-                      HP
+                    <div className="w-8 h-8 rounded-lg flex items-center justify-center overflow-hidden font-black text-white" style={{ backgroundColor: carrierAccentColor }}>
+                      {activeCarrier.logoUrl ? <img src={activeCarrier.logoUrl} alt={carrierBrandName + ' logo'} className="w-full h-full object-contain" /> : carrierInitials}
                     </div>
                     <div>
-                      <h3 className="font-bold text-white text-sm">{cmsConfig.brandName}</h3>
+                      <h3 className="font-bold text-white text-sm">{carrierBrandName}</h3>
                       <p className="text-[10px] text-[#FFAA4C] font-mono font-bold">OPERATING SYSTEM</p>
                     </div>
                   </div>

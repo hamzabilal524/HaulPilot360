@@ -6,6 +6,9 @@ import { recordAuditLog, requireAuth, requireRoles } from '../auth.ts';
 import type { AuthenticatedRequest } from '../auth.ts';
 import { getBillingConfigStatus } from '../billing.ts';
 import { mapCarrierRow } from './auth.ts';
+import { sendTransactionalEmail } from '../email.ts';
+import { getDocumentStorage } from './operations.ts';
+import { processPendingDocumentStorageCleanup } from '../document-cleanup.ts';
 
 export const adminRouter = express.Router();
 
@@ -21,7 +24,17 @@ function safeParse<T>(raw: string | null | undefined, fallback: T): T {
 }
 
 adminRouter.get('/overview', (_req: AuthenticatedRequest, res: Response) => {
-  const carriers = db.prepare('SELECT * FROM carriers ORDER BY created_at DESC').all().map(mapCarrierRow);
+  const activeTruckRows = db
+    .prepare("SELECT carrier_id, COUNT(*) AS c FROM trucks WHERE UPPER(status) = 'ACTIVE' GROUP BY carrier_id")
+    .all() as { carrier_id: string; c: number }[];
+  const activeTruckCounts = new Map(activeTruckRows.map((row) => [row.carrier_id, Number(row.c)]));
+  const carriers = db
+    .prepare('SELECT * FROM carriers ORDER BY created_at DESC')
+    .all()
+    .map((row: any) => ({
+      ...mapCarrierRow(row),
+      activeTruckCount: activeTruckCounts.get(row.id) ?? 0,
+    }));
   const plans = db.prepare('SELECT * FROM subscription_plans').all().map((p: any) => ({
     id: p.id,
     name: p.name,
@@ -198,17 +211,250 @@ adminRouter.get('/overview', (_req: AuthenticatedRequest, res: Response) => {
   });
 });
 
+
+// Super Admin: manually provision a carrier and invite its owner.
+adminRouter.post('/carriers', async (req: AuthenticatedRequest, res: Response) => {
+  const body = (req.body || {}) as Record<string, unknown>;
+  const companyName = String(body.companyName ?? body.name ?? '').trim();
+  const ownerName = String(body.ownerName ?? '').trim();
+  const ownerEmail = String(body.ownerEmail ?? body.email ?? '').trim().toLowerCase();
+
+  if (!companyName || companyName.length > 120) {
+    res.status(400).json({ error: 'Company name is required and must be 120 characters or fewer.' });
+    return;
+  }
+  if (!ownerName || ownerName.length > 120) {
+    res.status(400).json({ error: 'Owner name is required and must be 120 characters or fewer.' });
+    return;
+  }
+  if (ownerEmail.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ownerEmail)) {
+    res.status(400).json({ error: 'Enter a valid owner email address.' });
+    return;
+  }
+
+  const existingUser = db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(ownerEmail);
+  if (existingUser) {
+    res.status(409).json({ error: 'This email already belongs to an existing user.' });
+    return;
+  }
+
+  const existingInvite = db.prepare(
+    "SELECT id FROM invitations WHERE LOWER(email) = ? AND status = 'PENDING' AND expires_at > ?"
+  ).get(ownerEmail, new Date().toISOString());
+
+  if (existingInvite) {
+    res.status(409).json({ error: 'This email already has a pending invitation.' });
+    return;
+  }
+
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const carrierId = 'car-' + crypto.randomUUID();
+  const invitationId = 'inv-' + crypto.randomUUID();
+  const token = crypto.randomBytes(32).toString('hex');
+  const expiresAt = new Date(now.getTime() + 7 * 86400_000).toISOString();
+
+  const optionalText = (value: unknown, max = 160) =>
+    typeof value === 'string' ? value.trim().slice(0, max) : '';
+
+  const dotNumber = optionalText(body.dotNumber, 40);
+  const mcNumber = optionalText(body.mcNumber, 40);
+  const address = optionalText(body.address, 200);
+  const city = optionalText(body.city, 100);
+  const state = optionalText(body.state, 50).toUpperCase();
+  const zip = optionalText(body.zip, 20);
+  const phone = optionalText(body.phone, 40);
+  const fleetSize = optionalText(body.fleetSize, 80) || '1 Power Unit';
+  const businessType = optionalText(body.businessType, 80) || 'OWNER_OPERATOR_FLEET';
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    db.prepare(`
+      INSERT INTO carriers (
+        id, name, dot_number, mc_number, address, city, state, zip, phone, email,
+        fleet_size, business_type, plan_id, subscription_status, billing_cycle,
+        trial_days_remaining, owner_name, current_period_start, current_period_end,
+        equipment_types_json, box_lengths_json, trucking_operation_type, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PER_TRUCK', 'PENDING', 'MONTHLY',
+        0, ?, NULL, NULL, '[]', '[]', '', ?)
+    `).run(
+      carrierId, companyName, dotNumber, mcNumber, address, city, state, zip,
+      phone, ownerEmail, fleetSize, businessType, ownerName, nowIso
+    );
+
+    db.prepare(`
+      INSERT INTO invitations (
+        id, carrier_id, email, name, role, portal_role, token,
+        invited_by_user_id, status, expires_at, created_at
+      ) VALUES (?, ?, ?, ?, 'OWNER', 'OWNER_DASHBOARD', ?, ?, 'PENDING', ?, ?)
+    `).run(
+      invitationId, carrierId, ownerEmail, ownerName, token,
+      req.authUser!.id, expiresAt, nowIso
+    );
+
+    recordAuditLog({
+      carrierId,
+      userId: req.authUser!.id,
+      userEmail: req.authUser!.email,
+      action: 'ADMIN_CARRIER_CREATED',
+      resourceType: 'CARRIER',
+      resourceId: carrierId,
+      details: 'Manually provisioned carrier with PENDING PER_TRUCK subscription.',
+    });
+
+    recordAuditLog({
+      carrierId,
+      userId: req.authUser!.id,
+      userEmail: req.authUser!.email,
+      action: 'ADMIN_OWNER_INVITATION_CREATED',
+      resourceType: 'INVITATION',
+      resourceId: invitationId,
+      details: 'Created owner dashboard invitation.',
+    });
+
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+
+  const configuredAppUrl = process.env.PUBLIC_APP_URL || process.env.APP_URL;
+  const appBaseUrl = (configuredAppUrl || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+  const inviteUrl = `${appBaseUrl}/?invite=${encodeURIComponent(token)}`;
+  const escapeHtml = (value: string) =>
+    value.replace(/[&<>"']/g, (char) => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;',
+    })[char] || char);
+
+  const emailResult = await sendTransactionalEmail({
+    to: ownerEmail,
+    subject: `Your ${companyName} account invitation - HaulPilot 360`,
+    text: `Hello ${ownerName},
+
+Your company workspace has been created on HaulPilot 360.
+
+Accept your invitation and set your password using this link:
+${inviteUrl}
+
+This invitation expires in 7 days.
+
+HaulPilot 360 Team`,
+    html: `<p>Hello ${escapeHtml(ownerName)},</p><p>Your company workspace has been created on HaulPilot 360.</p><p><a href="${escapeHtml(inviteUrl)}">Accept invitation and set your password</a></p><p>This invitation expires in 7 days.</p><p>HaulPilot 360 Team</p>`,
+  });
+
+  const carrierRow = db.prepare('SELECT * FROM carriers WHERE id = ?').get(carrierId) as Record<string, any>;
+
+  res.status(201).json({
+    carrier: mapCarrierRow(carrierRow),
+    invitation: { id: invitationId, email: ownerEmail, expiresAt },
+    inviteUrl,
+    emailDelivery: {
+      smtpConfigured: emailResult.smtpConfigured,
+      sent: emailResult.sent,
+    },
+  });
+});
+// Super Admin: update carrier-specific branding.
+adminRouter.patch('/carriers/:carrierId/branding', (req: AuthenticatedRequest, res: Response) => {
+  const { carrierId } = req.params;
+  const body = req.body as Record<string, unknown>;
+
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    res.status(400).json({ error: 'Invalid branding data.' });
+    return;
+  }
+
+  const updates: string[] = [];
+  const values: string[] = [];
+
+  if (Object.prototype.hasOwnProperty.call(body, 'brandName')) {
+    if (typeof body.brandName !== 'string' || !body.brandName.trim() || body.brandName.trim().length > 80) {
+      res.status(400).json({ error: 'Brand name must contain 1 to 80 characters.' });
+      return;
+    }
+    updates.push('brand_name = ?');
+    values.push(body.brandName.trim());
+  }
+
+  if (Object.prototype.hasOwnProperty.call(body, 'logoUrl')) {
+    if (typeof body.logoUrl !== 'string' || body.logoUrl.length > 2048) {
+      res.status(400).json({ error: 'Invalid logo URL.' });
+      return;
+    }
+    const logoUrl = body.logoUrl.trim();
+    if (logoUrl && !(/^https:\/\/[^\s]+$/i.test(logoUrl) || (/^\/(?!\/)[^\s]*$/.test(logoUrl)))) {
+      res.status(400).json({ error: 'Logo must use HTTPS or a safe relative path.' });
+      return;
+    }
+    updates.push('logo_url = ?');
+    values.push(logoUrl);
+  }
+
+  for (const field of ['primaryColor', 'accentColor'] as const) {
+    if (Object.prototype.hasOwnProperty.call(body, field)) {
+      const color = body[field];
+      if (typeof color !== 'string' || !/^#[0-9A-Fa-f]{6}$/.test(color)) {
+        res.status(400).json({ error: 'Colors must be valid six-digit hex values.' });
+        return;
+      }
+      updates.push(`${field === 'primaryColor' ? 'primary_color' : 'accent_color'} = ?`);
+      values.push(color);
+    }
+  }
+
+  if (updates.length === 0) {
+    res.status(400).json({ error: 'No valid branding fields were provided.' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT id FROM carriers WHERE id = ?').get(carrierId);
+  if (!existing) {
+    res.status(404).json({ error: 'Carrier not found.' });
+    return;
+  }
+
+  db.prepare(`UPDATE carriers SET ${updates.join(', ')} WHERE id = ?`).run(...values, carrierId);
+
+  recordAuditLog({
+    carrierId,
+    userId: req.authUser?.id,
+    userEmail: req.authUser?.email,
+    action: 'ADMIN_CARRIER_BRANDING_UPDATED',
+    resourceType: 'CARRIER',
+    resourceId: carrierId,
+    details: `Updated branding fields: ${updates.map((field) => field.split(' = ')[0]).join(', ')}`,
+  });
+
+  const updated = db.prepare('SELECT * FROM carriers WHERE id = ?').get(carrierId) as Record<string, any>;
+  res.json({ carrier: mapCarrierRow(updated) });
+});
 adminRouter.patch('/carriers/:carrierId/status', (req: AuthenticatedRequest, res: Response) => {
   const { carrierId } = req.params;
   const { subscriptionStatus, planId } = req.body as { subscriptionStatus?: string; planId?: string };
+  const allowedStatuses = ['PENDING', 'ACTIVE', 'PAST_DUE', 'GRACE_PERIOD', 'SUSPENDED', 'EXPIRED', 'CANCELLED', 'LOCKED'];
+  const normalizedStatus = subscriptionStatus === undefined ? undefined : String(subscriptionStatus).toUpperCase();
+
+  if (normalizedStatus !== undefined && !allowedStatuses.includes(normalizedStatus)) {
+    res.status(400).json({ error: 'Invalid subscription status.' });
+    return;
+  }
+  if (planId !== undefined && planId !== 'PER_TRUCK') {
+    res.status(400).json({ error: 'Only the PER_TRUCK billing plan is supported.' });
+    return;
+  }
+
   const row = db.prepare('SELECT id FROM carriers WHERE id = ?').get(carrierId);
   if (!row) {
     res.status(404).json({ error: 'Carrier not found.' });
     return;
   }
 
-  if (subscriptionStatus) {
-    db.prepare('UPDATE carriers SET subscription_status = ? WHERE id = ?').run(subscriptionStatus, carrierId);
+  if (normalizedStatus !== undefined) {
+    db.prepare('UPDATE carriers SET subscription_status = ? WHERE id = ?').run(normalizedStatus, carrierId);
   }
   if (planId) {
     db.prepare('UPDATE carriers SET plan_id = ? WHERE id = ?').run(planId, carrierId);
@@ -232,17 +478,12 @@ adminRouter.put('/plans/:planId', (req: AuthenticatedRequest, res: Response) => 
   const { planId } = req.params;
   const {
     name,
-    monthlyPrice,
-    annualPrice,
     maxDrivers,
     maxTrucks,
     trailerLimit,
     employeeLimit,
     storageLimitGb,
-    trialPeriodDays,
-    customPricing,
     stripeMonthlyPriceId,
-    stripeAnnualPriceId,
     description,
     includedFeatures,
   } = req.body as Record<string, any>;
@@ -250,6 +491,10 @@ adminRouter.put('/plans/:planId', (req: AuthenticatedRequest, res: Response) => 
   const existing = db.prepare('SELECT * FROM subscription_plans WHERE id = ?').get(planId) as Record<string, any> | undefined;
   if (!existing) {
     res.status(404).json({ error: 'Subscription plan not found.' });
+    return;
+  }
+  if (planId !== 'PER_TRUCK') {
+    res.status(400).json({ error: 'Only the PER_TRUCK plan can be managed.' });
     return;
   }
 
@@ -262,17 +507,17 @@ adminRouter.put('/plans/:planId', (req: AuthenticatedRequest, res: Response) => 
     WHERE id = ?
   `).run(
     name ?? existing.name,
-    Number(monthlyPrice ?? existing.monthly_price),
-    Number(annualPrice ?? existing.annual_price),
+    10,
+    0,
     Number(maxDrivers ?? existing.max_drivers),
     Number(maxTrucks ?? existing.max_trucks),
     Number(trailerLimit ?? existing.trailer_limit),
     Number(employeeLimit ?? existing.employee_limit),
     Number(storageLimitGb ?? existing.storage_limit_gb),
-    Number(trialPeriodDays ?? existing.trial_period_days),
-    customPricing !== undefined ? (customPricing ? 1 : 0) : existing.custom_pricing,
+    0,
+    0,
     stripeMonthlyPriceId !== undefined ? stripeMonthlyPriceId : existing.stripe_monthly_price_id,
-    stripeAnnualPriceId !== undefined ? stripeAnnualPriceId : existing.stripe_annual_price_id,
+    null,
     description ?? existing.description,
     includedFeatures ? JSON.stringify(includedFeatures) : existing.included_features_json,
     planId
@@ -290,6 +535,8 @@ adminRouter.put('/plans/:planId', (req: AuthenticatedRequest, res: Response) => 
 });
 
 adminRouter.post('/plans', (req: AuthenticatedRequest, res: Response) => {
+  res.status(400).json({ error: 'Additional plans are disabled. HaulPilot 360 uses $10 per active truck per month.' });
+  return;
   const b = req.body as Record<string, any>;
   const cleanId = String(b.id || '')
     .trim()
@@ -325,7 +572,7 @@ adminRouter.post('/plans', (req: AuthenticatedRequest, res: Response) => {
     Number(b.employeeLimit || 10),
     Number(b.storageLimitGb || 25),
     b.gpsAccess === false ? 0 : 1,
-    Number(b.trialPeriodDays ?? 14),
+    Number(b.trialPeriodDays ?? 0),
     b.customPricing ? 1 : 0,
     b.stripeMonthlyPriceId || null,
     b.stripeAnnualPriceId || null,
@@ -349,6 +596,18 @@ adminRouter.post('/plans', (req: AuthenticatedRequest, res: Response) => {
 adminRouter.patch('/plans/:planId/status', (req: AuthenticatedRequest, res: Response) => {
   const { planId } = req.params;
   const { isActive } = req.body as { isActive?: boolean };
+  if (typeof isActive !== 'boolean') {
+    res.status(400).json({ error: 'isActive must be true or false.' });
+    return;
+  }
+  if (planId !== 'PER_TRUCK' && isActive === true) {
+    res.status(400).json({ error: 'Only the PER_TRUCK plan can be activated.' });
+    return;
+  }
+  if (planId === 'PER_TRUCK' && isActive === false) {
+    res.status(400).json({ error: 'The PER_TRUCK plan cannot be deactivated.' });
+    return;
+  }
   const result = db.prepare('UPDATE subscription_plans SET is_active = ? WHERE id = ?').run(isActive ? 1 : 0, planId);
   if (result.changes === 0) {
     res.status(404).json({ error: 'Subscription plan not found.' });
@@ -393,6 +652,10 @@ adminRouter.get('/users', (_req: AuthenticatedRequest, res: Response) => {
 adminRouter.patch('/users/:userId', (req: AuthenticatedRequest, res: Response) => {
   const { userId } = req.params;
   const { isActive, role } = req.body as { isActive?: boolean; role?: string };
+  if (isActive !== undefined && typeof isActive !== 'boolean') {
+    res.status(400).json({ error: 'isActive must be true or false.' });
+    return;
+  }
   const target = db.prepare('SELECT id, role, is_active, carrier_id FROM users WHERE id = ?').get(userId) as
     | { id: string; role: string; is_active: number; carrier_id: string | null }
     | undefined;
@@ -401,12 +664,19 @@ adminRouter.patch('/users/:userId', (req: AuthenticatedRequest, res: Response) =
     return;
   }
 
-  if (userId === req.authUser?.id && isActive === false) {
-    res.status(400).json({ error: 'You cannot deactivate your own active Super Admin session.' });
+  const allowedRoles = ['SUPER_ADMIN', 'OWNER', 'DISPATCHER', 'DRIVER', 'STAFF'];
+  const normalizedRole = role === undefined ? undefined : String(role).toUpperCase();
+  if (normalizedRole !== undefined && !allowedRoles.includes(normalizedRole)) {
+    res.status(400).json({ error: 'Invalid user role.' });
     return;
   }
 
-  if (target.role === 'SUPER_ADMIN' && (isActive === false || (role && role !== 'SUPER_ADMIN'))) {
+  if (userId === req.authUser?.id && (isActive === false || (normalizedRole !== undefined && normalizedRole !== 'SUPER_ADMIN'))) {
+    res.status(400).json({ error: 'You cannot deactivate or demote your own Super Admin account.' });
+    return;
+  }
+
+  if (target.role === 'SUPER_ADMIN' && (isActive === false || (normalizedRole !== undefined && normalizedRole !== 'SUPER_ADMIN'))) {
     const activeAdmins = (
       db.prepare("SELECT COUNT(*) AS c FROM users WHERE role = 'SUPER_ADMIN' AND is_active = 1").get() as { c: number }
     ).c;
@@ -417,8 +687,7 @@ adminRouter.patch('/users/:userId', (req: AuthenticatedRequest, res: Response) =
   }
 
   const nextActive = isActive !== undefined ? (isActive ? 1 : 0) : target.is_active;
-  const allowedRoles = ['SUPER_ADMIN', 'OWNER', 'DISPATCHER', 'DRIVER', 'STAFF'];
-  const nextRole = role && allowedRoles.includes(role.toUpperCase()) ? role.toUpperCase() : target.role;
+  const nextRole = normalizedRole ?? target.role;
   const shouldRevokeSessions = nextActive === 0 || nextRole !== target.role;
 
   db.prepare(
@@ -489,7 +758,15 @@ adminRouter.post('/discounts', (req: AuthenticatedRequest, res: Response) => {
 adminRouter.patch('/discounts/:id', (req: AuthenticatedRequest, res: Response) => {
   const { id } = req.params;
   const { active } = req.body as { active?: boolean };
-  db.prepare('UPDATE discount_codes SET active = ? WHERE id = ?').run(active ? 1 : 0, id);
+  if (typeof active !== 'boolean') {
+    res.status(400).json({ error: 'active must be true or false.' });
+    return;
+  }
+  const result = db.prepare('UPDATE discount_codes SET active = ? WHERE id = ?').run(active ? 1 : 0, id);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Discount code not found.' });
+    return;
+  }
   res.json({ ok: true });
 });
 
@@ -528,6 +805,129 @@ adminRouter.get('/backup', async (req: AuthenticatedRequest, res: Response) => {
   } catch (err) {
     res.status(500).json({ error: err instanceof Error ? err.message : 'Database backup failed.' });
   }
+});
+
+
+
+adminRouter.get('/document-storage-cleanup', (req: AuthenticatedRequest, res: Response) => {
+  const requestedStatus = typeof req.query.status === 'string'
+    ? req.query.status.trim().toUpperCase()
+    : '';
+
+  const allowedStatuses = new Set(['PENDING', 'PROCESSING', 'FAILED']);
+  if (requestedStatus && !allowedStatuses.has(requestedStatus)) {
+    res.status(400).json({ error: 'Invalid cleanup status filter.' });
+    return;
+  }
+
+  const summaryRows = db.prepare(`
+    SELECT status, COUNT(*) AS count
+    FROM document_storage_cleanup
+    GROUP BY status
+  `).all() as Array<{ status: string; count: number }>;
+
+  const summary = {
+    PENDING: 0,
+    PROCESSING: 0,
+    FAILED: 0,
+  };
+
+  for (const row of summaryRows) {
+    if (row.status in summary) {
+      summary[row.status as keyof typeof summary] = Number(row.count);
+    }
+  }
+
+  const items = requestedStatus
+    ? db.prepare(`
+        SELECT q.id, q.carrier_id, c.name AS carrier_name,
+          q.storage_key, q.status, q.attempts, q.next_attempt_at,
+          q.lease_until, q.last_error, q.created_at, q.updated_at
+        FROM document_storage_cleanup q
+        LEFT JOIN carriers c ON c.id = q.carrier_id
+        WHERE q.status = ?
+        ORDER BY q.created_at ASC
+        LIMIT 100
+      `).all(requestedStatus)
+    : db.prepare(`
+        SELECT q.id, q.carrier_id, c.name AS carrier_name,
+          q.storage_key, q.status, q.attempts, q.next_attempt_at,
+          q.lease_until, q.last_error, q.created_at, q.updated_at
+        FROM document_storage_cleanup q
+        LEFT JOIN carriers c ON c.id = q.carrier_id
+        ORDER BY q.created_at ASC
+        LIMIT 100
+      `).all();
+
+  res.json({ summary, items });
+});
+
+adminRouter.post('/document-storage-cleanup/:id/retry', async (
+  req: AuthenticatedRequest,
+  res: Response
+) => {
+  const cleanupId = String(req.params.id || '').trim();
+
+  if (!cleanupId || cleanupId.length > 200) {
+    res.status(400).json({ error: 'Invalid cleanup record ID.' });
+    return;
+  }
+
+  const existing = db.prepare(`
+    SELECT id, carrier_id, status
+    FROM document_storage_cleanup
+    WHERE id = ?
+  `).get(cleanupId) as
+    | { id: string; carrier_id: string; status: string }
+    | undefined;
+
+  if (!existing) {
+    res.status(404).json({ error: 'Cleanup record not found.' });
+    return;
+  }
+
+  if (existing.status !== 'FAILED') {
+    res.status(409).json({ error: 'Only failed cleanup records can be retried.' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+
+  const updated = db.prepare(`
+    UPDATE document_storage_cleanup
+    SET status = 'PENDING',
+        attempts = 0,
+        next_attempt_at = ?,
+        lease_until = NULL,
+        last_error = '',
+        updated_at = ?
+    WHERE id = ? AND status = 'FAILED'
+  `).run(nowIso, nowIso, cleanupId);
+
+  if (Number(updated.changes) !== 1) {
+    res.status(409).json({ error: 'Cleanup record changed. Refresh and try again.' });
+    return;
+  }
+
+  recordAuditLog({
+    carrierId: existing.carrier_id,
+    userId: req.authUser?.id,
+    userEmail: req.authUser?.email,
+    action: 'DOCUMENT_STORAGE_CLEANUP_RETRIED',
+    resourceType: 'DOCUMENT_STORAGE_CLEANUP',
+    resourceId: cleanupId,
+    details: 'Super Admin manually reset a failed document storage cleanup for retry.',
+  });
+
+  const result = await processPendingDocumentStorageCleanup(
+    () => {
+      const storage = getDocumentStorage();
+      return storage ? { delete: (key: string) => storage.delete(key) } : null;
+    },
+    { limit: 1, carrierId: existing.carrier_id }
+  );
+
+  res.json({ ok: true, result });
 });
 
 adminRouter.post('/reset-clean', (req: AuthenticatedRequest, res: Response) => {

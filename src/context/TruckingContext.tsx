@@ -161,6 +161,14 @@ const EMPTY_METRICS: WorkspaceMetrics = {
 const EMPTY_CARRIER: CarrierAccount = {
   id: '',
   name: 'Sign In or Register Carrier',
+  brandName: 'HaulPilot 360',
+  logoUrl: '',
+  primaryColor: '#101C2C',
+  accentColor: '#2563EB',
+  subdomain: '',
+  customDomain: '',
+  whiteLabelEnabled: false,
+  brandingMode: 'SHARED',
   dotNumber: '—',
   mcNumber: '—',
   address: '',
@@ -171,10 +179,10 @@ const EMPTY_CARRIER: CarrierAccount = {
   email: '',
   fleetSize: '0 Power Units',
   businessType: 'OWNER_OPERATOR_FLEET',
-  planId: 'FREE_TRIAL',
+  planId: 'PER_TRUCK',
   subscriptionStatus: 'PENDING',
   billingCycle: 'MONTHLY',
-  trialDaysRemaining: 14,
+  trialDaysRemaining: 0,
   ownerName: '',
   createdAt: new Date().toISOString(),
   equipmentTypes: [],
@@ -293,6 +301,8 @@ interface TruckingContextType {
   openStripePortal: () => Promise<void>;
   cancelSubscription: () => Promise<void>;
   reactivateSubscription: () => Promise<void>;
+  updateCarrierBranding: (carrierId: string, updates: { brandName: string; logoUrl: string; primaryColor: string; accentColor: string }) => Promise<boolean>;
+  createCarrierAndInviteOwner: (details: { companyName: string; ownerName: string; ownerEmail: string; dotNumber?: string; mcNumber?: string; address?: string; city?: string; state?: string; zip?: string; phone?: string; fleetSize?: string; businessType?: string }) => Promise<{ ok: boolean; inviteUrl?: string; emailSent?: boolean; emailConfigured?: boolean }>;
   updateCarrierStatus: (
     carrierId: string,
     status: CarrierAccount['subscriptionStatus'],
@@ -363,7 +373,7 @@ interface TruckingContextType {
 
   // Documents
   documents: TruckDocument[];
-  addDocument: (doc: Omit<TruckDocument, 'id'> & { fileBase64?: string }) => Promise<boolean>;
+  addDocument: (doc: Omit<TruckDocument, 'id' | 'verified'> & { fileBase64?: string }) => Promise<boolean>;
   deleteDocument: (id: string) => Promise<boolean>;
 
   // Invoices & A/R Aging
@@ -1502,6 +1512,87 @@ export const TruckingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     }
   };
 
+  const updateCarrierBranding = async (
+    carrierId: string,
+    updates: { brandName: string; logoUrl: string; primaryColor: string; accentColor: string }
+  ): Promise<boolean> => {
+    if (!authUser || authUser.role !== 'SUPER_ADMIN') {
+      if (!authUser) {
+        setAuthModalMode('LOGIN');
+        setAuthModalOpen(true);
+      }
+      showToast('ERROR', 'Super Admin Required', 'Sign in as Super Admin to update carrier branding.');
+      return false;
+    }
+    try {
+      await apiFetch(`/api/admin/carriers/${carrierId}/branding`, {
+        method: 'PATCH',
+        body: JSON.stringify(updates),
+      });
+      await refreshAdminOverview();
+      if (carrierId === activeCarrierId) await refreshWorkspace(carrierId);
+      showToast('SUCCESS', 'Carrier Branding Saved', 'Carrier branding settings have been updated.');
+      return true;
+    } catch (err) {
+      handleApiError(err, 'Carrier Branding Update Failed');
+      return false;
+    }
+  };
+  const createCarrierAndInviteOwner = async (
+    details: {
+      companyName: string;
+      ownerName: string;
+      ownerEmail: string;
+      dotNumber?: string;
+      mcNumber?: string;
+      address?: string;
+      city?: string;
+      state?: string;
+      zip?: string;
+      phone?: string;
+      fleetSize?: string;
+      businessType?: string;
+    }
+  ): Promise<{ ok: boolean; inviteUrl?: string; emailSent?: boolean; emailConfigured?: boolean }> => {
+    if (!authUser || authUser.role !== 'SUPER_ADMIN') {
+      if (!authUser) {
+        setAuthModalMode('LOGIN');
+        setAuthModalOpen(true);
+      }
+      showToast('ERROR', 'Super Admin Required', 'Sign in as Super Admin to create carrier accounts.');
+      return { ok: false };
+    }
+
+    try {
+      const result = await apiFetch('/api/admin/carriers', {
+        method: 'POST',
+        body: JSON.stringify(details),
+      });
+
+      await refreshAdminOverview();
+
+      const emailSent = Boolean(result?.emailDelivery?.sent);
+      const emailConfigured = Boolean(result?.emailDelivery?.smtpConfigured);
+
+      showToast(
+        'SUCCESS',
+        'Carrier Created',
+        emailSent
+          ? 'Carrier workspace created and owner invitation email sent.'
+          : 'Carrier workspace created. Copy the invitation link and share it with the owner.'
+      );
+
+      return {
+        ok: true,
+        inviteUrl: result?.inviteUrl,
+        emailSent,
+        emailConfigured,
+      };
+    } catch (err) {
+      handleApiError(err, 'Carrier Creation Failed');
+      return { ok: false };
+    }
+  };
   const updateCarrierStatus = async (
     carrierId: string,
     status: CarrierAccount['subscriptionStatus'],
@@ -1847,7 +1938,7 @@ export const TruckingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
     );
   };
 
-  const addDocument = async (doc: Omit<TruckDocument, 'id'> & { fileBase64?: string }) => {
+  const addDocument = async (doc: Omit<TruckDocument, 'id' | 'verified'> & { fileBase64?: string }) => {
     return await mutateAndRefresh(
       apiFetch('/api/documents', { method: 'POST', body: JSON.stringify(doc) }),
       'Document Saved',
@@ -2094,6 +2185,8 @@ export const TruckingProvider: React.FC<{ children: React.ReactNode }> = ({ chil
         openStripePortal,
         cancelSubscription,
         reactivateSubscription,
+        updateCarrierBranding,
+        createCarrierAndInviteOwner,
         updateCarrierStatus,
         subscriptionModalOpen,
         setSubscriptionModalOpen,

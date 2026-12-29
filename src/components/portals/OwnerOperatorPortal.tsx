@@ -117,11 +117,10 @@ export const OwnerOperatorPortal: React.FC = () => {
         issuedDate: new Date().toISOString().split('T')[0],
         expirationDate: docExpiry,
         entityId: myTruck?.id || currentDriver?.id || activeCarrier.id,
-        entityType: myTruck ? 'TRUCK' : 'COMPANY',
+        entityType: myTruck ? 'TRUCK' : currentDriver ? 'DRIVER' : 'COMPANY',
         fileName: file.name,
         mimeType: file.type || 'application/octet-stream',
         fileBase64: base64,
-        verified: true,
       });
       if (ok) setDocTitle('');
     };
